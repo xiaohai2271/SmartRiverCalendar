@@ -1,0 +1,46 @@
+{
+  "projectId": "6b32593800118b039205",
+  "endpoint": "https://app.menghuan.life/v1",
+  "tablesDB": [
+    {
+      "$id": "main",
+      "name": "SmartRiverCalendar",
+      "enabled": true
+    }
+  ],
+  "buckets": [
+    {
+      "$id": "avatars",
+      "name": "avatars",
+      "enabled": true,
+      "fileSecurity": false,
+      "maximumFileSize": 2097152,
+      "allowedFileExtensions": ["jpg", "jpeg", "png", "webp"]
+    },
+    {
+      "$id": "releases",
+      "name": "releases",
+      "enabled": true,
+      "fileSecurity": false,
+      "maximumFileSize": 300000000,
+      "allowedFileExtensions": []
+    }
+  ],
+  "functions": [
+    {
+      "$id": "api",
+      "name": "SmartRiver API",
+      "runtime": "node-22",
+      "path": "functions/api",
+      "entrypoint": "src/main.js",
+      "execute": ["any"],
+      "enabled": true,
+      "logging": true,
+      "events": [],
+      "schedule": "*/30 * * * *",
+      "timeout": 120,
+      "commands": "",
+      "scopes": []
+    }
+  ]
+}

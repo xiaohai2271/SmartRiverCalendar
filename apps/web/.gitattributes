@@ -1,0 +1,10 @@
+# Shell scripts must always use LF line endings (CRLF breaks shebang in Linux containers)
+*.sh text eol=lf
+
+# Web config files should also use LF
+*.conf text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Default behavior for other files
+* text=auto
