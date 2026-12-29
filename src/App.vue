@@ -135,6 +135,7 @@ import { checkForUpdateDetails, startUpdate, setSkippedVersion } from './service
 import { startReminderService, stopReminderService, onReminderPopup, offReminderPopup, handleSnoozeReminder, markReminderProcessed, markReminderAsViewed } from './services/reminder'
 import { isTauri, enableClockHook, setClockHookBlockPopup } from './utils/tauri'
 import { initWindowToggleListener } from './composables/useWindowToggle'
+import { usePopupNavigation } from './composables/usePopupNavigation'
 import type { CalendarEvent, Todo, PopupNavigationPayload } from './types'
 
 const settingsStore = useSettingsStore()
@@ -253,6 +254,8 @@ function handleSnoozeEvent(event: CustomEvent) {
   handleSnoozeReminder(itemId, snoozeTime)
 }
 
+const { handlePopupNavigate: dispatchPopupNavigate, handleReminderView } = usePopupNavigation()
+
 // 处理弹出窗口导航事件
 async function handlePopupNavigate(payload: PopupNavigationPayload) {
   try {
@@ -262,39 +265,8 @@ async function handlePopupNavigate(payload: PopupNavigationPayload) {
       await mainWindow.show()
       await mainWindow.setFocus()
     }
-    
-    // 根据动作类型处理
-    switch (payload.action) {
-      case 'createEvent':
-        // 切换到日历页，创建事件（预填日期）
-        await router.push('/calendar')
-        // TODO: 打开事件创建弹窗，预填日期
-        break
-      case 'viewEvents':
-        // 切换到日历页，定位到该日
-        await router.push('/calendar')
-        // TODO: 切换到日视图，定位到该日期
-        break
-      case 'viewEventDetail':
-        // 切换到日历页，打开事件详情
-        await router.push('/calendar')
-        // TODO: 打开事件详情弹窗
-        break
-      case 'createTodo':
-        // 切换到待办页，创建待办
-        await router.push('/todos')
-        // TODO: 打开待办创建弹窗，预填日期
-        break
-      case 'viewTodos':
-        // 切换到待办页，查看当日截止待办
-        await router.push('/todos')
-        // TODO: 过滤当日截止待办
-        break
-      case 'openMain':
-        // 仅打开主窗口
-        await router.push('/')
-        break
-    }
+
+    await dispatchPopupNavigate(payload)
   } catch (error) {
     console.error('[App] 处理弹出窗口导航失败:', error)
   }
@@ -360,14 +332,8 @@ async function handleReminderAction(payload: ReminderActionPayload) {
           markReminderAsViewed(payload.itemId)
           markReminderProcessed()
 
-          // 根据类型导航到相应页面
-          if (payload.type === 'event') {
-            await router.push('/calendar')
-            // TODO: 打开事件详情弹窗
-          } else if (payload.type === 'todo') {
-            await router.push('/todos')
-            // TODO: 打开待办详情弹窗
-          }
+          // 根据类型导航到相应页面并打开详情
+          await handleReminderView(payload)
 
           console.log('[App] 查看详情:', payload.type, payload.itemId)
         }

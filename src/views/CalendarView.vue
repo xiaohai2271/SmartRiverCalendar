@@ -249,6 +249,13 @@
         </div>
       </div>
     </Transition>
+
+    <!-- 只读事件详情弹窗（用于精简面板 / 提醒窗口「查看事件详情」） -->
+    <EventDetailModal
+      :visible="eventDetailVisible"
+      :event="detailEvent"
+      @close="eventDetailVisible = false"
+    />
   </div>
 </template>
 
@@ -261,7 +268,10 @@ import WeekView from '../components/calendar/WeekView.vue'
 import DayView from '../components/calendar/DayView.vue'
 import YearView from '../components/calendar/YearView.vue'
 import ColorPicker from '../components/calendar/ColorPicker.vue'
+import EventDetailModal from '../components/common/EventDetailModal.vue'
 import { formatDateLocale } from '../utils/date'
+import { usePlatform } from '@/platform/provider'
+import { usePendingNavigation, parseLocalDateStr } from '@/composables/usePendingNavigation'
 import type { CalendarView, CalendarEvent } from '../types'
 
 const calendarStore = useCalendarStore()
@@ -468,11 +478,12 @@ function formatTimeString(timestamp: number): string {
   return `${hours}:${minutes}`
 }
 
-// 打开新建事件弹窗
-function openAddEventModal() {
+// 打开新建事件弹窗（支持可选预填本地日期 YYYY-MM-DD；模板点击传入的 MouseEvent 自动忽略）
+function openAddEventModal(dateArg?: string | MouseEvent) {
   isEditingEvent.value = false
   editingEventId.value = null
-  const today = getTodayString()
+  const presetDate = typeof dateArg === 'string' ? parseLocalDateStr(dateArg) : null
+  const today = presetDate ? getDateString(presetDate) : getTodayString()
   const defaultCalendarId = getFirstWritableCalendarId()
   eventFormData.value = {
     title: '',
@@ -615,6 +626,57 @@ function viewDaySchedules(date: Date) {
   const dateString = `${year}-${month}-${day}`
   router.push({ path: '/schedules', query: { date: dateString } })
 }
+
+// ==================== 一次性导航意图消费（精简面板 / 提醒窗口） ====================
+const pendingNav = usePendingNavigation()
+const eventDetailVisible = ref(false)
+const detailEvent = ref<CalendarEvent | null>(null)
+
+async function openEventDetailById(itemId: string, dateStr?: string): Promise<void> {
+  let target = calendarStore.events.find(e => String(e.id) === String(itemId)) ?? null
+  if (!target) {
+    try {
+      const { eventRepo } = usePlatform()
+      const day = dateStr ? parseLocalDateStr(dateStr) : null
+      if (day) {
+        const start = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, 0, 0, 0).getTime()
+        const end = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 23, 59, 59, 999).getTime()
+        const list = await eventRepo.getByTimeRange(start, end)
+        target = list.find(e => String(e.id) === String(itemId)) ?? null
+      }
+      if (!target) {
+        const all = await eventRepo.getAll()
+        target = all.find(e => String(e.id) === String(itemId)) ?? null
+      }
+    } catch (error) {
+      console.warn('[CalendarView] 查询指定事件失败:', error)
+    }
+  }
+
+  if (!target) {
+    console.warn('[CalendarView] 未找到事件 ID:', itemId)
+    return
+  }
+  detailEvent.value = target
+  eventDetailVisible.value = true
+}
+
+watch(
+  () => pendingNav.intent.value?.nonce,
+  async (nonce) => {
+    if (!nonce) return
+    // 原子消费本视图负责的意图，避免重复触发、跨视图抢占或重新挂载重放
+    const current = pendingNav.tryConsume(nonce, ['event-create', 'event-detail'])
+    if (!current) return
+
+    if (current.target === 'event-create') {
+      openAddEventModal(current.date)
+    } else if (current.itemId) {
+      await openEventDetailById(current.itemId, current.date)
+    }
+  },
+  { immediate: true }
+)
 </script>
 
 <style scoped>

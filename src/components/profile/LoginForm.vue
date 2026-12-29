@@ -149,7 +149,7 @@ async function handleSubmit(): Promise<void> {
     if (success) {
       emit('login-success')
     } else {
-      errorMessage.value = '登录失败，请检查邮箱和密码'
+      errorMessage.value = authStore.lastAuthError || '登录失败，请检查邮箱和密码'
     }
   } catch (error) {
     console.error('登录失败:', error)

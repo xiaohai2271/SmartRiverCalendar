@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { WebAuthRepository } from '@/platform/web/auth.repo'
 import { WebApiClient } from '@/platform/web/api-client'
-import { RepositoryError, RepoErrorCodes } from '@/platform/errors'
 import type { SsoEvent } from '@/platform/types/auth.repository'
 
 // mock fetch
@@ -59,7 +58,11 @@ describe('WebAuthRepository SSO 方法', () => {
 
   beforeEach(() => {
     MockBroadcastChannel.instances = []
+    sessionStorage.clear()
+    localStorage.clear()
     apiClient = new WebApiClient()
+    apiClient.setApiUrl('https://test-api.example.com/v1')
+    apiClient.clearTokens()
     authRepo = new WebAuthRepository(apiClient)
     vi.clearAllMocks()
   })
@@ -68,76 +71,19 @@ describe('WebAuthRepository SSO 方法', () => {
     MockBroadcastChannel.instances = []
   })
 
-  describe('detectSsoSession()', () => {
-    it('200 响应应返回 loggedIn: true 和用户数据', async () => {
-      const mockUser = {
-        id: 1,
-        email: 'test@example.com',
-        display_name: '测试用户',
-        avatar_url: null,
-        provider: 'local',
-      }
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ code: 0, data: mockUser }),
-      })
-
-      const result = await authRepo.detectSsoSession()
-      expect(result.loggedIn).toBe(true)
-      expect(result.user!.email).toBe('test@example.com')
-
-      // 验证请求携带 credentials: 'include'
-      expect(mockFetch).toHaveBeenCalledWith(
-        expect.stringContaining('/user/profile'),
-        expect.objectContaining({ credentials: 'include' })
-      )
-    })
-
-    it('401 响应 + wasLoggedIn=false 应返回 loggedIn: false', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        status: 401,
-        json: async () => ({ code: 401 }),
-      })
-
+  describe('detectSsoSession()（0.3.0 起停用同根域 Cookie SSO）', () => {
+    it('直接返回 loggedIn: false，不再发起 Cookie 探测请求', async () => {
       const result = await authRepo.detectSsoSession()
       expect(result.loggedIn).toBe(false)
+      expect(mockFetch).not.toHaveBeenCalled()
     })
+  })
 
-    it('401 响应 + wasLoggedIn=true 应抛出 SSO_SESSION_EXPIRED', async () => {
-      authRepo.setWasLoggedInGetter(() => true)
-
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        status: 401,
-        json: async () => ({ code: 401 }),
-      })
-
-      try {
-        await authRepo.detectSsoSession()
-        expect.fail('应抛出 SSO_SESSION_EXPIRED 错误')
-      } catch (error) {
-        expect(error).toBeInstanceOf(RepositoryError)
-        expect((error as RepositoryError).code).toBe(RepoErrorCodes.SSO_SESSION_EXPIRED)
-      }
-    })
-
-    it('网络错误应返回 loggedIn: false，不抛错', async () => {
-      mockFetch.mockRejectedValueOnce(new TypeError('NetworkError'))
-
-      const result = await authRepo.detectSsoSession()
-      expect(result.loggedIn).toBe(false)
-    })
-
-    it('非 200/401 响应应返回 loggedIn: false', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        status: 500,
-        json: async () => ({ code: 500 }),
-      })
-
-      const result = await authRepo.detectSsoSession()
-      expect(result.loggedIn).toBe(false)
+  describe('refreshToken()', () => {
+    it('委托 apiClient.refreshTokens() 返回结果', async () => {
+      const spy = vi.spyOn(apiClient, 'refreshTokens').mockResolvedValueOnce(true)
+      await expect(authRepo.refreshToken()).resolves.toBe(true)
+      expect(spy).toHaveBeenCalledTimes(1)
     })
   })
 

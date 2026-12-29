@@ -51,7 +51,7 @@
           </div>
           <div class="cal-actions">
             <input type="checkbox" :checked="cal.visible" @change="toggleCalendar(cal.id)" />
-            <button v-if="cal.type === 'exchange' || cal.type === 'caldav'" class="delete-btn" @click="confirmDeleteAccount(cal.id, cal.name)" aria-label="删除账号">
+            <button v-if="cal.type === 'exchange' || cal.type === 'caldav'" class="delete-btn" @click="confirmDeleteAccount(cal)" aria-label="删除账号">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="3 6 5 6 21 6"></polyline>
                 <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
@@ -289,9 +289,10 @@ async function addExternalCalendars(): Promise<void> {
 /**
  * 确认删除账号
  */
-function confirmDeleteAccount(accountId: string, accountName: string): void {
-  deleteTarget.id = accountId
-  deleteTarget.name = accountName
+function confirmDeleteAccount(cal: { id: string; name: string; accountId?: string }): void {
+  // 删除的是外部账号：必须传关联账号 ID（accountId），不能传本地日历主键 ID
+  deleteTarget.id = cal.accountId || cal.id
+  deleteTarget.name = cal.name
   showDeleteConfirm.value = true
 }
 
@@ -306,8 +307,13 @@ async function deleteAccount(): Promise<void> {
 
   try {
     await invokeDeleteAccount(deleteTarget.id)
-    // 从日历列表中移除
-    calendarStore.deleteCalendar(deleteTarget.id)
+    // 从日历列表中移除该账号关联的日历
+    const relatedCals = calendarStore.calendars.filter(
+      c => c.accountId === deleteTarget.id || c.id === deleteTarget.id
+    )
+    for (const c of relatedCals) {
+      await calendarStore.deleteCalendar(c.id)
+    }
     showDeleteConfirm.value = false
   } catch (error) {
     console.error('Delete failed:', error)

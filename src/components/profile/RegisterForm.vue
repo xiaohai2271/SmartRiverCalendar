@@ -157,8 +157,8 @@ function validateForm(): boolean {
   if (!formData.password) {
     errors.password = '请输入密码'
     isValid = false
-  } else if (formData.password.length < 6) {
-    errors.password = '密码至少需要6位'
+  } else if (formData.password.length < 8) {
+    errors.password = '密码长度至少为 8 位'
     isValid = false
   } else {
     errors.password = ''
@@ -188,7 +188,7 @@ async function handleSubmit(): Promise<void> {
     if (success) {
       emit('register-success')
     } else {
-      errorMessage.value = '注册失败，该邮箱可能已被注册'
+      errorMessage.value = authStore.lastAuthError || '注册失败，该邮箱可能已被注册'
     }
   } catch (error) {
     console.error('注册失败:', error)

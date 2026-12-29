@@ -90,7 +90,15 @@ export class TauriSyncRepository implements ISyncRepository {
   }
 
   async deleteAccount(accountId: string): Promise<void> {
-    await safeInvoke('delete_account', { accountId })
+    const numericId = Number(accountId)
+    if (!accountId || !Number.isInteger(numericId) || numericId <= 0) {
+      throw new RepositoryError({
+        code: RepoErrorCodes.VALIDATION_ERROR,
+        message: `无效的账号 ID：${accountId}`,
+        platform: this.platform,
+      })
+    }
+    await safeInvoke('delete_db_account', { id: numericId })
   }
 
   async getExternalCalendars(params: ExternalEventParams): Promise<ExternalCalendarInfo[]> {

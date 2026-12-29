@@ -17,6 +17,8 @@ export const useAuthStore = defineStore('auth', () => {
   const lastSyncAt = ref<number | null>(null)
   const isInitialized = ref<boolean>(false)
   const wasLoggedIn = ref<boolean>(false)
+  /** 最近一次认证失败的可读错误原因（供登录/注册表单展示后端具体错误） */
+  const lastAuthError = ref<string>('')
 
   // Computed
   const authState = computed<AuthState>(() => ({
@@ -97,6 +99,7 @@ export const useAuthStore = defineStore('auth', () => {
    * 用户登录
    */
   async function login(credentials: LoginRequest): Promise<boolean> {
+    lastAuthError.value = ''
     try {
       const { authRepo } = usePlatform()
       const encryptedPassword = await encryptPassword(credentials.password)
@@ -119,12 +122,20 @@ export const useAuthStore = defineStore('auth', () => {
         console.error('[AuthStore] 登录成功但获取用户信息失败，回滚认证状态:', userError)
         user.value = null
         isAuthenticated.value = false
+        // 清理已写入的本地 token，避免刷新页面后恢复半登录态
+        try {
+          await authRepo.logout()
+        } catch (logoutError) {
+          console.warn('[AuthStore] 登录回滚清理 token 失败:', logoutError)
+        }
         return false
       }
     } catch (error) {
       if (error instanceof RepositoryError) {
+        lastAuthError.value = error.message || '登录失败，请检查邮箱和密码'
         console.error('[AuthStore] 登录失败:', error.code, error.message)
       } else {
+        lastAuthError.value = error instanceof Error && error.message ? error.message : '登录失败，请稍后重试'
         console.error('登录失败:', error)
       }
       return false
@@ -157,12 +168,20 @@ export const useAuthStore = defineStore('auth', () => {
         console.error('[AuthStore] 注册成功但获取用户信息失败，回滚认证状态:', userError)
         user.value = null
         isAuthenticated.value = false
+        // 清理已写入的本地 token，避免刷新页面后恢复半登录态
+        try {
+          await authRepo.logout()
+        } catch (logoutError) {
+          console.warn('[AuthStore] 注册回滚清理 token 失败:', logoutError)
+        }
         return false
       }
     } catch (error) {
       if (error instanceof RepositoryError) {
+        lastAuthError.value = error.message || '注册失败，该邮箱可能已被注册'
         console.error('[AuthStore] 注册失败:', error.code, error.message)
       } else {
+        lastAuthError.value = error instanceof Error && error.message ? error.message : '注册失败，请稍后重试'
         console.error('注册失败:', error)
       }
       return false
@@ -173,6 +192,7 @@ export const useAuthStore = defineStore('auth', () => {
    * GitHub OAuth 登录
    */
   async function loginWithGithub(clientId: string, redirectUri: string): Promise<boolean> {
+    lastAuthError.value = ''
     try {
       const { authRepo, capabilities } = usePlatform()
       if (!capabilities.hasOAuthCallback) {
@@ -191,14 +211,27 @@ export const useAuthStore = defineStore('auth', () => {
           const currentUser = await authRepo.getCurrentUser()
           user.value = currentUser
           isAuthenticated.value = true
+          wasLoggedIn.value = true
+          localStorage.setItem('lastKnownLoggedIn', 'true')
+
+          const { useCalendarStore } = await import('./calendar')
+          const calendarStore = useCalendarStore()
+          await calendarStore.loginTransition()
+
           return true
         } catch (userError) {
           console.error('[AuthStore] GitHub 登录成功但获取用户信息失败:', userError)
+          lastAuthError.value = '登录成功但获取用户信息失败，请重试'
           return false
         }
       }
       return false
     } catch (error) {
+      if (error instanceof RepositoryError) {
+        lastAuthError.value = error.message || 'GitHub 登录失败'
+      } else {
+        lastAuthError.value = 'GitHub 登录失败，请稍后重试'
+      }
       if (error instanceof RepositoryError && error.code === RepoErrorCodes.UNSUPPORTED_OPERATION) {
         console.warn('[AuthStore] GitHub OAuth 登录暂不支持当前平台')
       } else {
@@ -252,18 +285,26 @@ export const useAuthStore = defineStore('auth', () => {
    * 刷新访问令牌
    */
   async function refreshToken(): Promise<boolean> {
+    const { authRepo } = usePlatform()
+    const clearLocalAuth = async () => {
+      user.value = null
+      isAuthenticated.value = false
+      try {
+        await authRepo.logout()
+      } catch (logoutError) {
+        console.warn('[AuthStore] 刷新失败后清理本地 token 失败:', logoutError)
+      }
+    }
+
     try {
-      const { authRepo } = usePlatform()
       const success = await authRepo.refreshToken()
       if (!success) {
-        user.value = null
-        isAuthenticated.value = false
+        await clearLocalAuth()
       }
       return success
     } catch (error) {
       console.error('刷新令牌失败:', error)
-      user.value = null
-      isAuthenticated.value = false
+      await clearLocalAuth()
       return false
     }
   }
@@ -373,6 +414,7 @@ export const useAuthStore = defineStore('auth', () => {
     lastSyncAt,
     isInitialized,
     wasLoggedIn,
+    lastAuthError,
     // Computed
     authState,
     // Actions

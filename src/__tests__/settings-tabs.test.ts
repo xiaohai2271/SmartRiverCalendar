@@ -38,9 +38,7 @@ vi.mock('../utils/tauri', () => ({
   getClockHookStatus: vi.fn(() => Promise.resolve('等待中')),
   invokeConnectExchange: vi.fn(() => Promise.resolve({ success: false, error: 'mock' })),
   invokeConnectCalDAV: vi.fn(() => Promise.resolve({ success: false, error: 'mock' })),
-  invokeSyncCalendar: vi.fn(() => Promise.resolve()),
   invokeDeleteAccount: vi.fn(() => Promise.resolve()),
-  invokeGetSyncStatus: vi.fn(() => Promise.resolve(null))
 }))
 
 // Mock platform provider

@@ -72,7 +72,11 @@ export class WebSyncRepository implements ISyncRepository {
       account_id: params.accountId,
     })
     if (response.code !== 0 || !response.data) {
-      return []
+      throw new RepositoryError({
+        code: RepoErrorCodes.NETWORK_ERROR,
+        message: response.message || '无法获取外部日历列表',
+        platform: this.platform,
+      })
     }
     return response.data.map(cal => ({
       id: cal.id,

@@ -11,16 +11,7 @@ function canUpdate(): boolean {
   return useCapabilities().hasAutoUpdate
 }
 
-// UpgradeLink 配置
-// 请在 UpgradeLink 后台获取以下配置信息
-// 1. 访问 https://www.toolsetlink.com 注册账户
-// 2. 创建 Tauri 应用获取 tauriKey
-// 3. 在密钥管理中获取 AccessKey 和 AccessSecret
-// 注意：API Key 通过环境变量注入，请参考 .env.example 配置
-const UPGRADE_CONFIG = {
-  accessKey: import.meta.env.VITE_UPDATER_ACCESS_KEY || '',
-  tauriKey: import.meta.env.VITE_UPDATER_TAURI_KEY || '',
-}
+// 更新源已迁移至自建 Appwrite（无需额外鉴权 Header）
 
 /**
  * 检查并安装更新
@@ -32,12 +23,7 @@ export async function checkAndInstallUpdate(showNotification = true): Promise<vo
     const currentVersion = await getVersion()
     console.log('当前版本:', currentVersion)
 
-    const update = await check({
-      timeout: 5000,
-      headers: {
-        'X-AccessKey': UPGRADE_CONFIG.accessKey,
-      },
-    })
+    const update = await check({ timeout: 10000 })
 
     if (update) {
       console.log('发现新版本:', update.version)
@@ -103,12 +89,7 @@ export async function checkAndInstallUpdate(showNotification = true): Promise<vo
 export async function checkForUpdate(): Promise<boolean> {
   if (!canUpdate()) return false
   try {
-    const update = await check({
-      timeout: 5000,
-      headers: {
-        'X-AccessKey': UPGRADE_CONFIG.accessKey,
-      },
-    })
+    const update = await check({ timeout: 10000 })
 
     return update !== null
   } catch (error) {
@@ -174,10 +155,7 @@ export function isVersionSkipped(version: string): boolean {
 export async function checkForUpdateDetails(): Promise<import('@/types').UpdateInfo | null> {
   if (!canUpdate()) return null
   try {
-    const update = await check({
-      timeout: 5000,
-      headers: { 'X-AccessKey': UPGRADE_CONFIG.accessKey },
-    })
+    const update = await check({ timeout: 10000 })
 
     if (!update) return null
 
@@ -204,10 +182,7 @@ export async function startUpdate(updateInfo: import('@/types').UpdateInfo): Pro
     throw new Error('当前平台不支持自动更新')
   }
   // 重新获取 Update 对象
-  const update = await check({
-    timeout: 5000,
-    headers: { 'X-AccessKey': UPGRADE_CONFIG.accessKey },
-  })
+  const update = await check({ timeout: 10000 })
 
   if (!update || update.version !== updateInfo.version) {
     throw new Error('无法获取更新信息')

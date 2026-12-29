@@ -33,6 +33,7 @@ pub fn create_tables(conn: &Connection) -> Result<(), DatabaseError> {
             visible INTEGER NOT NULL DEFAULT 1,
             sync_enabled INTEGER NOT NULL DEFAULT 0,
             read_only INTEGER NOT NULL DEFAULT 0,
+            external_id TEXT,
             user_id INTEGER,
             deleted_at INTEGER,
             timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
@@ -228,6 +229,7 @@ pub fn init_database(conn: &Connection) -> Result<(), DatabaseError> {
         "ALTER TABLE events ADD COLUMN external_id TEXT",
         "ALTER TABLE accounts ADD COLUMN key_salt TEXT",
         "ALTER TABLE calendars ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE calendars ADD COLUMN external_id TEXT",
     ];
     for sql in &migrations {
         let _ = conn.execute(sql, []);

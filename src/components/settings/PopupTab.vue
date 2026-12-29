@@ -8,8 +8,8 @@
         <label>日期详情显示农历</label>
         <input
           type="checkbox"
-          v-model="popupSettingsStore.settings.popupShowLunar"
-          @change="savePopupSettings"
+          :checked="popupSettingsStore.settings.popupShowLunar"
+          @change="handleToggle('popupShowLunar', ($event.target as HTMLInputElement).checked)"
         />
       </div>
 
@@ -18,8 +18,8 @@
         <label>显示农历节日</label>
         <input
           type="checkbox"
-          v-model="popupSettingsStore.settings.popupShowLunarFestival"
-          @change="savePopupSettings"
+          :checked="popupSettingsStore.settings.popupShowLunarFestival"
+          @change="handleToggle('popupShowLunarFestival', ($event.target as HTMLInputElement).checked)"
         />
       </div>
 
@@ -28,8 +28,8 @@
         <label>显示节气</label>
         <input
           type="checkbox"
-          v-model="popupSettingsStore.settings.popupShowSolarTerm"
-          @change="savePopupSettings"
+          :checked="popupSettingsStore.settings.popupShowSolarTerm"
+          @change="handleToggle('popupShowSolarTerm', ($event.target as HTMLInputElement).checked)"
         />
       </div>
 
@@ -38,8 +38,8 @@
         <label>显示节假日/调休</label>
         <input
           type="checkbox"
-          v-model="popupSettingsStore.settings.popupShowHoliday"
-          @change="savePopupSettings"
+          :checked="popupSettingsStore.settings.popupShowHoliday"
+          @change="handleToggle('popupShowHoliday', ($event.target as HTMLInputElement).checked)"
         />
       </div>
 
@@ -48,8 +48,8 @@
         <label>显示日程事件</label>
         <input
           type="checkbox"
-          v-model="popupSettingsStore.settings.popupShowEvents"
-          @change="savePopupSettings"
+          :checked="popupSettingsStore.settings.popupShowEvents"
+          @change="handleToggle('popupShowEvents', ($event.target as HTMLInputElement).checked)"
         />
       </div>
 
@@ -58,11 +58,32 @@
         <label>日历格子显示农历</label>
         <input
           type="checkbox"
-          v-model="popupSettingsStore.settings.popupCalendarShowLunar"
-          @change="savePopupSettings"
+          :checked="popupSettingsStore.settings.popupCalendarShowLunar"
+          @change="handleToggle('popupCalendarShowLunar', ($event.target as HTMLInputElement).checked)"
         />
       </div>
 
+      <!-- 窗口尺寸 -->
+      <div class="setting-item">
+        <label>窗口尺寸</label>
+        <select
+          :value="popupSettingsStore.settings.popupWindowSize || 'medium'"
+          data-testid="popup-tab-window-size-select"
+          @change="handleWindowSizeChange"
+        >
+          <option value="small">紧凑模式</option>
+          <option value="medium">默认大小</option>
+          <option value="large">宽松视口</option>
+        </select>
+      </div>
+
+      <!-- 恢复默认设置 -->
+      <div class="setting-item">
+        <label>恢复默认设置</label>
+        <button type="button" class="fluent-button" @click="popupSettingsStore.resetPopupSettings()">
+          恢复默认设置
+        </button>
+      </div>
 
     </div>
   </div>
@@ -70,15 +91,18 @@
 
 <script setup lang="ts">
 import { usePopupSettingsStore } from '../../stores/popupSettings'
+import type { PopupSettings, PopupWindowSize } from '../../types'
 
 // 获取精简面板设置 store
 const popupSettingsStore = usePopupSettingsStore()
 
-/**
- * 保存精简面板设置
- */
-function savePopupSettings() {
-  popupSettingsStore.savePopupSettings()
+function handleToggle(key: keyof Omit<PopupSettings, 'popupWindowSize'>, value: boolean): void {
+  void popupSettingsStore.updatePopupSettings({ [key]: value })
+}
+
+function handleWindowSizeChange(event: Event): void {
+  const select = event.target as HTMLSelectElement
+  void popupSettingsStore.updatePopupSettings({ popupWindowSize: select.value as PopupWindowSize })
 }
 </script>
 

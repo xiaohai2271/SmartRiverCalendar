@@ -496,15 +496,6 @@ export async function invokeConnectCalDAV(serverUrl: string, username: string, p
   return safeInvokeWithResult('connect_caldav', { serverUrl, username, password })
 }
 
-// 外部日历同步
-export async function invokeSyncCalendar(accountId: string) {
-  return safeInvoke<any>('sync_now', { accountId })
-}
-
-export async function invokeSyncAllCalendars() {
-  return safeInvoke<any>('sync_all')
-}
-
 // 获取外部日历列表
 export async function invokeGetExternalCalendars(account: any) {
   console.log('[invokeGetExternalCalendars] account:', account)
@@ -527,19 +518,13 @@ export async function invokeGetAllAccounts() {
   return invokeGetAllDbAccounts()
 }
 
-// 删除外部账号
-export async function invokeDeleteAccount(accountId: string) {
-  return safeInvoke<void>('delete_account', { accountId })
-}
-
-// 获取同步状态
-export async function invokeGetSyncStatus(accountId: string) {
-  return safeInvoke<any>('get_sync_status', { accountId })
-}
-
-// 设置同步间隔
-export async function invokeSetSyncInterval(minutes: number) {
-  return safeInvoke<void>('set_sync_interval', { minutes })
+// 删除外部账号（对应后端真实命令 delete_db_account）
+export async function invokeDeleteAccount(accountId: string | number) {
+  const numericId = typeof accountId === 'number' ? accountId : Number(accountId)
+  if (accountId === '' || !Number.isInteger(numericId) || numericId <= 0) {
+    throw new Error(`无效的账号 ID：${accountId}`)
+  }
+  return safeInvoke<void>('delete_db_account', { id: numericId })
 }
 
 // ==================== 时钟点击检测相关 ====================
