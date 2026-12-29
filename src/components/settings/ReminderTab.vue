@@ -173,7 +173,7 @@
           <span class="item-desc">精简悬浮挂件面板的整体比例模式</span>
         </div>
         <div class="item-control">
-          <select v-model="popupSettingsStore.settings.popupWindowSize" @change="handleWindowSizeChange" class="fluent-select">
+          <select :value="popupSettingsStore.settings.popupWindowSize" @change="handleWindowSizeChange" class="fluent-select" data-testid="popup-window-size-select-reminder">
             <option value="small">紧凑模式</option>
             <option value="medium">默认大小</option>
             <option value="large">宽松视口</option>
@@ -310,7 +310,6 @@ import {
   getClockHookStatus,
 } from '../../utils/tauri'
 import { setPopupWindowSize } from '../../composables/useCalendarPopup'
-import { broadcastSettingsChange } from '../../utils/broadcast'
 import type { PopupWindowSize } from '../../types'
 
 // ==================== Stores ====================
@@ -385,11 +384,8 @@ async function handleWindowSizeChange(event: Event): Promise<void> {
   const select = event.target as HTMLSelectElement
   const newSize = select.value as PopupWindowSize
 
-  // 保存到 localStorage
-  popupSettingsStore.savePopupSettings()
-
-  // 广播变更通知精简窗口
-  broadcastSettingsChange('popupWindowSize', newSize)
+  // 统一走带广播的更新方法（含持久化与跨窗口实时同步）
+  await popupSettingsStore.updatePopupSettings({ popupWindowSize: newSize })
 
   // 直接调用窗口调整函数
   try {

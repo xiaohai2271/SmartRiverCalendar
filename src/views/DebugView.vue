@@ -1,4 +1,4 @@
-﻿<template>
+<template>
   <div class="debug-view">
     <div class="debug-header">
       <h2>调试页面</h2>
@@ -195,7 +195,7 @@
               v-model="apiConfig.apiUrl"
               type="text"
               class="api-url-input"
-              placeholder="https://calendar.menghuan.life/api"
+              placeholder="https://calendar-api.functions.app.menghuan.life/v1"
               style="flex: 1;"
             />
             <button
@@ -223,7 +223,7 @@
               v-model="apiConfig.platformUrl"
               type="text"
               class="api-url-input"
-              placeholder="https://calendar.menghuan.life"
+              placeholder="https://calendar-console.sites.app.menghuan.life"
               style="flex: 1;"
             />
             <button
@@ -363,8 +363,8 @@ const storageInfo = ref<Record<string, number>>({})
 
 // API 配置相关
 const apiConfig = reactive({
-  apiUrl: 'https://calendar.menghuan.life/api',
-  platformUrl: 'https://calendar.menghuan.life',
+  apiUrl: 'https://calendar-api.functions.app.menghuan.life/v1',
+  platformUrl: 'https://calendar-console.sites.app.menghuan.life',
 })
 const switchingApi = ref(false)
 const apiConfigMessage = ref('')
@@ -377,8 +377,8 @@ const connectivityResults = reactive<{
 
 // 一键填入线上默认地址
 function fillDefaultApiConfig() {
-  apiConfig.apiUrl = 'https://calendar.menghuan.life/api'
-  apiConfig.platformUrl = 'https://calendar.menghuan.life'
+  apiConfig.apiUrl = 'https://calendar-api.functions.app.menghuan.life/v1'
+  apiConfig.platformUrl = 'https://calendar-console.sites.app.menghuan.life'
 }
 
 // 检查连通性

@@ -58,8 +58,9 @@ export class WebAuthRepository implements IAuthRepository {
   }
 
   async logout(): Promise<void> {
+    const refreshTokenSnapshot = this.apiClient.getRefreshToken()
     try {
-      await this.apiClient.post('/auth/logout')
+      await this.apiClient.post('/auth/logout', refreshTokenSnapshot ? { refresh_token: refreshTokenSnapshot } : {})
     } finally {
       this.apiClient.clearTokens()
     }
@@ -92,19 +93,7 @@ export class WebAuthRepository implements IAuthRepository {
   }
 
   async refreshToken(): Promise<boolean> {
-    try {
-      const data = await this.apiClient.post<
-        ApiResponse<{ access_token: string; refresh_token: string; expires_in: number }>
-      >('/auth/refresh', { refresh_token: this.apiClient.getRefreshToken() })
-
-      if (data.code === 0 && data.data) {
-        this.apiClient.setTokens(data.data.access_token, data.data.refresh_token)
-        return true
-      }
-      return false
-    } catch {
-      return false
-    }
+    return this.apiClient.refreshTokens()
   }
 
   async getPublicKey(): Promise<string> {
@@ -124,50 +113,17 @@ export class WebAuthRepository implements IAuthRepository {
 
   // ─── SSO 方法 ───
 
-  private wasLoggedInGetter: (() => boolean) | null = null
   private ssoChannel: BroadcastChannel | null = null
 
-  /** 注入 wasLoggedIn getter，用于 detectSsoSession 中判断是否应抛 SSO_SESSION_EXPIRED */
+  /** 兼容保留：0.3.0 起同根域 Cookie SSO 已停用，该方法不再触发 Cookie 探测 */
   setWasLoggedInGetter(getter: () => boolean): void {
-    this.wasLoggedInGetter = getter
+    void getter
   }
 
   async detectSsoSession(): Promise<SsoSessionResult> {
-    // SSO 检测使用 cookie（credentials: 'include'），不走 apiClient（避免 Authorization header 和 token 刷新逻辑）
-    const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:1188/v1'
-    try {
-      const resp = await fetch(`${baseUrl}/user/profile`, {
-        credentials: 'include',
-      })
-      const data = await resp.json()
-
-      if (resp.ok && data.code === 0 && data.data) {
-        return {
-          loggedIn: true,
-          user: transformWebUser(data.data),
-        }
-      }
-
-      if (resp.status === 401) {
-        const wasLoggedIn = this.wasLoggedInGetter?.() ?? false
-        if (wasLoggedIn) {
-          throw new RepositoryError({
-            code: RepoErrorCodes.SSO_SESSION_EXPIRED,
-            message: 'SSO 会话已过期',
-            platform: this.platform,
-          })
-        }
-        return { loggedIn: false }
-      }
-
-      return { loggedIn: false }
-    } catch (error) {
-      if (error instanceof RepositoryError) {
-        throw error
-      }
-      // 网络错误，静默返回 false
-      return { loggedIn: false }
-    }
+    // 0.3.0 起迁移至跨子域 Appwrite Bearer JWT，服务端不再种有效 Cookie 会话，
+    // 不再使用 credentials: 'include' 探测 Cookie（保留方法仅作接口兼容）
+    return { loggedIn: false }
   }
 
   async notifySsoEvent(event: SsoEvent): Promise<void> {

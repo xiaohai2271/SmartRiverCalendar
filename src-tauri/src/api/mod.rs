@@ -10,13 +10,15 @@ pub mod types;
 pub mod mock;
 pub mod client;
 pub mod proxy;
+#[cfg(test)]
+mod live_smoke;
 
 // 重导出关键类型
 pub use config::ApiConfig;
 pub use errors::{ApiError, ApiResult};
 pub use types::{
     LoginRequest, RegisterRequest, AuthResponse, RefreshTokenResponse,
-    UserProfile, SyncUploadRequest, SyncDownloadResponse, BatchChanges,
+    UserProfile, SyncUploadRequest, SyncDownloadResponse, BatchChanges, BatchSyncFailure,
     EntityChanges, CalendarSyncItem, EventSyncItem, TodoSyncItem,
     CalendarDTO, EventDTO, TodoDTO, ApiResponse, PaginatedResponse,
 };
@@ -56,6 +58,12 @@ pub trait CalendarApi: Send + Sync {
 
     /// GitHub OAuth 登录
     async fn github_oauth(&self, code: &str, state: &str) -> ApiResult<AuthResponse>;
+
+    /// Appwrite OAuth Token 交换业务 Token（POST /auth/oauth-exchange）
+    /// 默认不支持，避免其他测试 Mock 实现被迫同步修改
+    async fn oauth_exchange(&self, _user_id: &str, _secret: &str) -> ApiResult<AuthResponse> {
+        Err(crate::api::ApiError::Other("当前 API 客户端不支持 OAuth Token 交换".to_string()))
+    }
 
     /// 刷新 Token
     async fn refresh_token(&self, refresh_token: &str) -> ApiResult<RefreshTokenResponse>;

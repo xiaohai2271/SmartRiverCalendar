@@ -97,6 +97,9 @@ const maxEventDots = 3
 // 显示设置
 const showLunar = computed(() => popupSettings.settings.popupCalendarShowLunar)
 const showEvents = computed(() => popupSettings.settings.popupShowEvents)
+const showSolarTerm = computed(() => popupSettings.settings.popupShowSolarTerm)
+const showHoliday = computed(() => popupSettings.settings.popupShowHoliday)
+const showLunarFestival = computed(() => popupSettings.settings.popupShowLunarFestival)
 
 // 周几显示（固定从周日开始）
 const weekDays = ['日', '一', '二', '三', '四', '五', '六']
@@ -162,10 +165,10 @@ function getLunarDisplay(day: Date): string {
   const info = getLunarInfo(day)
   if (!info) return ''
 
-  // 优先显示节日
-  if (info.holidayName) return info.holidayName
-  if (info.lunarFestival) return info.lunarFestival
-  if (info.solarTerm) return info.solarTerm
+  // 优先显示受对应开关控制的节假日 / 农历节日 / 节气
+  if (showHoliday.value && info.holidayName && !info.isWorkDay) return info.holidayName
+  if (showLunarFestival.value && info.lunarFestival) return info.lunarFestival
+  if (showSolarTerm.value && info.solarTerm) return info.solarTerm
 
   // 显示农历日期：初一显示月份，其他日期显示日期
   if (info.lunarDay === '初一') {
@@ -190,14 +193,20 @@ function getBadgesForDay(day: Date): Array<{ type: string; text: string; title: 
 
   const badges: Array<{ type: string; text: string; title: string }> = []
 
-  // 补班日（"补"）— 优先判断
-  if (info.isWorkDay) {
+  // 补班「补」徽标仅受节假日开关控制
+  if (showHoliday.value && info.isWorkDay) {
     badges.push({ type: 'makeup', text: '补', title: info.workDayName || '补班' })
   }
 
-  // 休息日（"休"）— 周末或法定节假日（排除补班日）
-  if ((info.isWeekend || info.isHoliday) && !info.isWorkDay) {
-    badges.push({ type: 'rest', text: '休', title: info.isHoliday ? (info.holidayName || '节假日') : '周末' })
+  // 休息日（"休"）徽标：普通周末保留；法定节假日名称/放假标识与开关绑定
+  if (info.isWeekend && !(showHoliday.value && info.isWorkDay)) {
+    badges.push({
+      type: 'rest',
+      text: '休',
+      title: showHoliday.value && info.isHoliday ? (info.holidayName || '节假日') : '周末'
+    })
+  } else if (showHoliday.value && info.isHoliday && !info.isWorkDay) {
+    badges.push({ type: 'rest', text: '休', title: info.holidayName || '节假日' })
   }
 
   return badges

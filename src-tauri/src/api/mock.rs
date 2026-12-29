@@ -296,6 +296,7 @@ impl CalendarApi for MockApiClient {
             },
             sync_token: format!("sync_{}", now),
             server_time: now,
+            failed: Vec::new(),
         })
     }
 
@@ -321,6 +322,8 @@ impl CalendarApi for MockApiClient {
                         visible: true,
                         sync_enabled: false,
                         updated_at: c.updated_at,
+                        client_id: None,
+                        external_id: None,
                     })
                     .collect()
             };
@@ -344,6 +347,8 @@ impl CalendarApi for MockApiClient {
                         location: e.location.clone(),
                         updated_at: e.updated_at,
                         client_id: None,
+                        repeat_rule: None,
+                        external_id: None,
                     })
                     .collect()
             };
@@ -367,6 +372,7 @@ impl CalendarApi for MockApiClient {
                         calendar_id: t.calendar_id,
                         updated_at: t.updated_at,
                         client_id: None,
+                    external_id: None,
                     })
                     .collect()
             };
@@ -391,7 +397,8 @@ impl CalendarApi for MockApiClient {
                 },
                 sync_token: format!("sync_{}", now),
                 server_time: now,
-            })
+            failed: Vec::new(),
+        })
         } else {
             // 无新变更
             Ok(SyncDownloadResponse {
@@ -414,7 +421,8 @@ impl CalendarApi for MockApiClient {
                 },
                 sync_token: format!("sync_{}", now),
                 server_time: now,
-            })
+            failed: Vec::new(),
+        })
         }
     }
 
@@ -869,6 +877,8 @@ mod tests {
                         visible: true,
                         sync_enabled: false,
                         updated_at: chrono::Utc::now().timestamp_millis(),
+                        client_id: None,
+                        external_id: None,
                     }],
                     updated: vec![],
                     deleted: vec![],

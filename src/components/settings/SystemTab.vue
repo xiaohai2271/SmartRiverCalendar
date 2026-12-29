@@ -22,7 +22,7 @@
       <h3>系统集成</h3>
       <div class="setting-item">
         <label>窗口大小</label>
-        <select v-model="popupSettingsStore.settings.popupWindowSize" @change="handleWindowSizeChange">
+        <select :value="popupSettingsStore.settings.popupWindowSize" @change="handleWindowSizeChange">
           <option value="small">紧凑</option>
           <option value="medium">默认</option>
           <option value="large">宽松</option>
@@ -144,7 +144,6 @@ import {
   getClockHookStatus,
 } from '../../utils/tauri'
 import { setPopupWindowSize } from '../../composables/useCalendarPopup'
-import { broadcastSettingsChange } from '../../utils/broadcast'
 import type { PopupWindowSize } from '../../types'
 
 // ==================== Store ====================
@@ -219,11 +218,8 @@ async function handleWindowSizeChange(event: Event): Promise<void> {
   const select = event.target as HTMLSelectElement
   const newSize = select.value as PopupWindowSize
 
-  // 保存到 localStorage (v-model 已经更新了 settings)
-  popupSettingsStore.savePopupSettings()
-
-  // 广播变更通知精简窗口
-  broadcastSettingsChange('popupWindowSize', newSize)
+  // 统一走带广播的更新方法（含持久化与跨窗口实时同步）
+  await popupSettingsStore.updatePopupSettings({ popupWindowSize: newSize })
 
   // 直接调用窗口调整函数，使弹出窗口实时生效
   try {

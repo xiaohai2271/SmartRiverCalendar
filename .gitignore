@@ -106,3 +106,14 @@ playwright-report/
 
 # Tauri 缓存
 .tauri/
+
+# Appwrite 子工程构建与本地环境
+apps/server/node_modules/
+apps/server/.appwrite/
+apps/server/.cache/
+apps/server/dist/
+apps/web/.env.*.local
+
+# 本地联调与冒烟测试产物
+dist-ci-*/
+smoke-*.png

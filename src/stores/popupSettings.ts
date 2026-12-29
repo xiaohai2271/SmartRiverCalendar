@@ -70,8 +70,16 @@ export const usePopupSettingsStore = defineStore('popupSettings', () => {
    * 重置设置为默认值
    */
   async function resetPopupSettings(): Promise<void> {
+    const oldValues = { ...settings.value }
     settings.value = { ...DEFAULT_POPUP_SETTINGS }
     await savePopupSettings()
+    // 广播与旧值不同的设置项，保证弹窗实时恢复默认
+    for (const key of Object.keys(DEFAULT_POPUP_SETTINGS) as (keyof PopupSettings)[]) {
+      const newValue = DEFAULT_POPUP_SETTINGS[key]
+      if (newValue !== undefined && newValue !== oldValues[key]) {
+        broadcastSettingsChange(key, newValue)
+      }
+    }
     console.log('[PopupSettings] 设置已重置为默认值')
   }
 

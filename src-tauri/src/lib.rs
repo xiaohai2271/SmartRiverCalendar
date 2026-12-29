@@ -79,6 +79,7 @@ pub fn run() {
     };
     log::info!("API 客户端初始化完成，api_url: {}, platform_url: {}", api_config.api_url, api_config.platform_url);
     let api_client: std::sync::Arc<dyn api::CalendarApi> = std::sync::Arc::new(api::ProxyApiClient::new(api_config));
+    let api_client_for_setup = api_client.clone();
 
     // 时钟点击检测管理器（仅 Windows）
     #[cfg(target_os = "windows")]
@@ -114,7 +115,42 @@ pub fn run() {
     }
 
     app_builder
-        .setup(|app| {
+        .setup(move |app| {
+            // 挂载 Token 刷新持久化回调：HttpClient 刷新成功后立即把新 Token 加密写入 SQLite，
+            // 避免 refresh_token 轮换后 SQLite 中仍是旧值导致重启掉登录。
+            if let Some(proxy) = api_client_for_setup
+                .as_ref()
+                .as_any()
+                .downcast_ref::<api::ProxyApiClient>()
+            {
+                let app_handle = app.handle().clone();
+                proxy.set_token_persist_callback(move |t| {
+                    let db_state = app_handle
+                        .try_state::<Mutex<DatabaseConnection>>()
+                        .ok_or_else(|| "数据库状态未初始化".to_string())?;
+                    let db_conn = db_state
+                        .lock()
+                        .map_err(|e| format!("数据库锁获取失败: {}", e))?;
+                    let conn = db_conn.get_connection();
+                    let user_id: i64 = conn
+                        .query_row(
+                            "SELECT user_id FROM local_users WHERE is_current = 1 LIMIT 1",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| format!("查询当前用户 ID 失败: {}", e))?;
+                    let token_info = auth::token::TokenInfo {
+                        access_token: t.access_token.clone(),
+                        refresh_token: t.refresh_token.clone(),
+                        expires_at: t.expires_at,
+                        user_id,
+                    };
+                    auth::token::TokenStore::new()
+                        .save_tokens(&conn, &token_info)
+                        .map_err(|e| e.to_string())
+                });
+            }
+
             #[cfg(desktop)]
             {
                 use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder};
@@ -333,13 +369,7 @@ pub fn run() {
             commands::is_window_visible,
             commands::connect_exchange,
             commands::connect_caldav,
-            commands::get_all_accounts,
-            commands::delete_account,
             commands::get_external_calendars,
-            commands::sync_now,
-            commands::sync_all,
-            commands::get_sync_status,
-            commands::set_sync_interval,
             commands::create_external_event,
             commands::get_external_events,
             commands::update_external_event,
@@ -417,8 +447,8 @@ pub fn run() {
             commands::auth_check_status,
             commands::auth_login,
             commands::auth_register,
-            commands::auth_oauth_github,
             commands::auth_oauth_start,
+            commands::auth_oauth_cancel,
             commands::auth_logout,
             commands::auth_get_profile,
             commands::auth_refresh_token,

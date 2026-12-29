@@ -195,6 +195,25 @@ impl EwsClient {
         }
     }
 
+    /// 按现有配置构造 EwsClient：若 server_url 是 http(s) URL 则直接使用；
+    /// 若 server_url 为空或是邮箱地址（connect_exchange 将邮箱存入了 server_url），则复用 Autodiscover 逻辑。
+    pub async fn from_server_or_email(
+        server_url: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<Self, String> {
+        let trimmed = server_url.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return Ok(Self::new(trimmed.to_string(), username.to_string(), password.to_string()));
+        }
+        let email = if trimmed.contains('@') {
+            trimmed.to_string()
+        } else {
+            username.to_string()
+        };
+        Self::discover(email, password.to_string()).await
+    }
+
     fn build_headers(&self, soap_action: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
 

@@ -1,0 +1,6 @@
+﻿# Frontend
+node_modules/
+dist/
+!dist/downloads/
+!dist/downloads/*.msi
+.vite/

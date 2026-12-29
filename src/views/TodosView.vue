@@ -25,6 +25,16 @@
         {{ tab.label }}
         <span v-if="tab.count !== undefined" class="tab-count">{{ tab.count }}</span>
       </button>
+      <button
+        v-if="dueDateFilter"
+        type="button"
+        class="tab due-date-filter-tag"
+        data-testid="due-date-filter-tag"
+        title="点击清除截止日期筛选"
+        @click="dueDateFilter = null"
+      >
+        {{ dueDateFilterLabel }}截止 <span class="filter-close">×</span>
+      </button>
     </div>
 
     <!-- Todos List -->
@@ -220,6 +230,7 @@ import { formatDate } from '../utils/date'
 import ContextMenu from '../components/common/ContextMenu.vue'
 import ConfirmPopover from '../components/common/ConfirmPopover.vue'
 import TodoDetailModal from '../components/common/TodoDetailModal.vue'
+import { usePendingNavigation, parseLocalDateStr } from '@/composables/usePendingNavigation'
 import type { Todo } from '../types'
 import type { MenuItem } from '../types'
 
@@ -245,6 +256,14 @@ onMounted(() => {
 })
 
 const filter = ref<'all' | 'pending' | 'completed'>('all')
+const dueDateFilter = ref<string | null>(null)
+
+const dueDateFilterLabel = computed(() => {
+  if (!dueDateFilter.value) return ''
+  const date = parseLocalDateStr(dueDateFilter.value)
+  return date ? `${date.getMonth() + 1}月${date.getDate()}日` : dueDateFilter.value
+})
+
 const showModal = ref(false)
 const isEditing = ref(false)
 const editingTodoId = ref<string | null>(null)
@@ -280,15 +299,31 @@ const filterTabs = computed(() => [
   { value: 'completed' as const, label: '已完成', count: todoStore.completedTodos.length }
 ])
 
+function formatTodoLocalDate(timestamp: number): string {
+  const date = new Date(timestamp)
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
 const filteredTodos = computed(() => {
+  let list: Todo[]
   switch (filter.value) {
     case 'pending':
-      return todoStore.pendingTodos
+      list = todoStore.pendingTodos
+      break
     case 'completed':
-      return todoStore.completedTodos
+      list = todoStore.completedTodos
+      break
     default:
-      return todoStore.todos
+      list = todoStore.todos
   }
+  if (dueDateFilter.value) {
+    const targetDate = dueDateFilter.value
+    list = list.filter(todo => todo.dueDate && formatTodoLocalDate(todo.dueDate) === targetDate)
+  }
+  return list
 })
 
 // 自动聚焦标题输入框
@@ -300,10 +335,16 @@ watch(showModal, (show) => {
   }
 })
 
-function openAddModal() {
+function openAddModal(dueDateArg?: string | MouseEvent) {
   isEditing.value = false
   editingTodoId.value = null
-  formData.value = { title: '', priority: 'medium', dueDate: '', calendarId: getFirstWritableCalendarId() }
+  const parsedDate = typeof dueDateArg === 'string' ? parseLocalDateStr(dueDateArg) : null
+  formData.value = {
+    title: '',
+    priority: 'medium',
+    dueDate: parsedDate ? formatTodoLocalDate(parsedDate.getTime()) : '',
+    calendarId: getFirstWritableCalendarId()
+  }
   showModal.value = true
 }
 
@@ -413,6 +454,38 @@ function showDeleteConfirm(e: MouseEvent) {
   contextMenuVisible.value = false
 }
 
+// 一次性导航意图消费（精简面板 / 提醒窗口）
+const pendingNav = usePendingNavigation()
+
+watch(
+  () => pendingNav.intent.value?.nonce,
+  async (nonce) => {
+    if (!nonce) return
+    const current = pendingNav.tryConsume(nonce, ['todo-create', 'todo-detail', 'todo-due-date'])
+    if (!current) return
+
+    if (current.target === 'todo-create') {
+      openAddModal(current.date)
+    } else if (current.target === 'todo-due-date') {
+      if (current.date && parseLocalDateStr(current.date)) {
+        dueDateFilter.value = current.date
+      }
+    } else if (current.target === 'todo-detail' && current.itemId) {
+      if (!todoStore.isInitialized) {
+        await todoStore.initialize()
+      }
+      const todo = todoStore.todos.find(t => String(t.id) === String(current.itemId))
+      if (todo) {
+        selectedTodo.value = todo
+        todoDetailVisible.value = true
+      } else {
+        console.warn('[TodosView] 未找到待办 ID:', current.itemId)
+      }
+    }
+  },
+  { immediate: true }
+)
+
 function handleConfirmDelete() {
   if (selectedTodo.value) {
     todoStore.deleteTodo(selectedTodo.value.id)
@@ -508,6 +581,23 @@ function handleToggleTodo() {
   background: var(--bg-secondary);
   color: var(--text-primary);
   box-shadow: var(--shadow-sm);
+}
+
+.due-date-filter-tag {
+  background: var(--accent-color);
+  color: white;
+  margin-left: 4px;
+}
+
+.due-date-filter-tag:hover {
+  color: white;
+  background: var(--accent-color);
+  opacity: 0.9;
+}
+
+.filter-close {
+  font-size: 14px;
+  line-height: 1;
 }
 
 .tab-count {

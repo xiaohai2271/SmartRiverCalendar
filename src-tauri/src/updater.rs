@@ -15,7 +15,7 @@
 //!     "updater": {
 //!       "pubkey": "公钥内容",
 //!       "endpoints": [
-//!         "https://api.upgrade.toolsetlink.com/v1/tauri/upgrade?..."
+//!         "https://calendar-api.functions.app.menghuan.life/v1/updater/{{target}}/{{arch}}/{{current_version}}"
 //!       ]
 //!     }
 //!   }

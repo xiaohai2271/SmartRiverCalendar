@@ -1,6 +1,5 @@
 import { encryptPassword, clearCachedPublicKey } from './rsa'
 import { usePlatform } from '@/platform/provider'
-import { useCapabilities } from '@/platform/provider'
 import type { User, AuthResponse } from '../types/auth'
 
 // 注意: Tauri 模式下 Token 仅在 Rust 层通过 keyring 安全存储
@@ -77,49 +76,6 @@ export class AuthService {
 
     // 触发认证状态变化回调
     this.triggerAuthChange(false, null)
-  }
-
-  /**
-   * GitHub OAuth 登录
-   * OAuth 登录目前仅支持 Tauri 桌面端（需要本地 HTTP 服务器接收回调）
-   * @param clientId GitHub 客户端 ID
-   * @param redirectUri 重定向 URI
-   * @returns 认证响应和用户信息，或 null
-   */
-  async githubLogin(clientId: string, redirectUri: string): Promise<{ authResponse: AuthResponse; user: User | null } | null> {
-    const capabilities = useCapabilities()
-
-    // OAuth 登录目前仅支持桌面端（需要本地 HTTP 服务器接收回调）
-    if (!capabilities.hasLocalDatabase) {
-      console.warn('[AuthService] GitHub OAuth 登录暂不支持 Web 模式')
-      return null
-    }
-
-    // OAuth 仍需通过 Tauri invoke（Rust 端启动本地 HTTP 服务器接收回调）
-    const { safeInvoke } = await import('@/utils/tauri')
-    const response = await safeInvoke<{
-      user_id: number
-      access_token: string
-      refresh_token: string
-      expires_in: number
-    }>('auth_oauth_github', {
-      clientId,
-      redirectUri
-    })
-
-    if (response?.access_token) {
-      const authResponse: AuthResponse = {
-        userId: response.user_id,
-        accessToken: response.access_token,
-        refreshToken: response.refresh_token,
-        expiresIn: response.expires_in
-      }
-      const user = await this.getCurrentUser()
-      this.triggerAuthChange(true, user)
-      return { authResponse, user }
-    }
-
-    return null
   }
 
   /**

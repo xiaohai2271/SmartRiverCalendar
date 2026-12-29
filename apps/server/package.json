@@ -1,0 +1,16 @@
+{
+  "name": "smartriver-appwrite-server",
+  "private": true,
+  "version": "0.3.0",
+  "type": "module",
+  "description": "小河日历 Appwrite 后端（TablesDB 表结构、API Function 与发布脚本）",
+  "scripts": {
+    "provision": "node scripts/provision.mjs",
+    "deploy": "node scripts/deploy-functions.mjs",
+    "smoke": "node scripts/smoke-test.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "node-appwrite": "^33.1.0"
+  }
+}

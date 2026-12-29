@@ -271,6 +271,40 @@ pub struct SyncDownloadResponse {
     /// 服务端当前时间戳（毫秒）
     #[serde(deserialize_with = "deserialize_string_or_number_i64")]
     pub server_time: i64,
+    /// 批量上传中失败的条目列表（老服务端不返回该字段时默认为空）
+    #[serde(default)]
+    pub failed: Vec<BatchSyncFailure>,
+}
+
+/// 批量同步失败条目（字段宽松兼容字符串/数字/null）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchSyncFailure {
+    /// 条目 ID（可能是服务端 num_id 或本地 ID）
+    #[serde(default, deserialize_with = "deserialize_lenient_option_string")]
+    pub id: Option<String>,
+    /// 客户端本地 ID
+    #[serde(default, deserialize_with = "deserialize_lenient_option_string")]
+    pub client_id: Option<String>,
+    /// 实体类型
+    #[serde(default, deserialize_with = "deserialize_lenient_option_string")]
+    pub r#type: Option<String>,
+    /// 失败原因
+    #[serde(default, deserialize_with = "deserialize_lenient_option_string")]
+    pub reason: Option<String>,
+}
+
+/// 宽松反序列化 Option<String>：兼容字符串、数字、null
+fn deserialize_lenient_option_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        other => Some(other.to_string()),
+    })
 }
 
 /// 批量变更集合
@@ -341,6 +375,12 @@ pub struct CalendarSyncItem {
     /// 更新时间戳（毫秒）
     #[serde(deserialize_with = "deserialize_string_or_number_i64")]
     pub updated_at: i64,
+    /// 客户端本地 ID（用于桌面本地自增 ID 与服务端 num_id 映射去重）
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// 远端标识（本地 external_id 对应的远端 num_id，更新已有远端行时携带）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
 }
 
 /// 事件同步条目
@@ -379,6 +419,12 @@ pub struct EventSyncItem {
     /// 客户端本地 ID（用于去重：远端回传时标识原始本地记录）
     #[serde(default)]
     pub client_id: Option<String>,
+    /// 重复规则（RRULE 或 JSON 字符串）
+    #[serde(default)]
+    pub repeat_rule: Option<String>,
+    /// 远端标识（本地 external_id 对应的远端 num_id，更新已有远端行时携带）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
 }
 
 /// 待办同步条目
@@ -407,6 +453,9 @@ pub struct TodoSyncItem {
     /// 客户端本地 ID（用于去重：远端回传时标识原始本地记录）
     #[serde(default)]
     pub client_id: Option<String>,
+    /// 远端标识（本地 external_id 对应的远端 num_id，更新已有远端行时携带）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
 }
 
 // ================================================================
@@ -669,6 +718,8 @@ mod tests {
                     visible: true,
                     sync_enabled: false,
                     updated_at: 1700000000000,
+                    client_id: None,
+                    external_id: None,
                 }],
                 updated: vec![],
                 deleted: vec![],
@@ -688,6 +739,8 @@ mod tests {
                     location: None,
                     updated_at: 1700000000000,
                     client_id: None,
+                    repeat_rule: None,
+                    external_id: None,
                 }],
                 updated: vec![],
                 deleted: vec![2],
@@ -755,11 +808,27 @@ mod tests {
             },
             sync_token: "token_abc123".to_string(),
             server_time: 1700000000000,
+            failed: Vec::new(),
         };
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("server_changes"));
         assert!(json.contains("sync_token"));
         assert!(json.contains("server_time"));
+    }
+
+    /// 测试：老服务端不返回 failed 字段时也能正常解析，且宽松字段类型兼容数字/字符串
+    #[test]
+    fn test_sync_download_response_without_failed_and_lenient_failure() {
+        let legacy = r#"{"server_changes":{"calendars":{"created":[],"updated":[],"deleted":[]},"events":{"created":[],"updated":[],"deleted":[]},"todos":{"created":[],"updated":[],"deleted":[]}},"sync_token":"t1","server_time":123}"#;
+        let r1: SyncDownloadResponse = serde_json::from_str(legacy).unwrap();
+        assert!(r1.failed.is_empty());
+
+        let with_failed = r#"{"server_changes":{"calendars":{"created":[],"updated":[],"deleted":[]},"events":{"created":[],"updated":[],"deleted":[]},"todos":{"created":[],"updated":[],"deleted":[]}},"sync_token":"t2","server_time":"456","failed":[{"id":99,"client_id":12,"type":"event","reason":null}]}"#;
+        let r2: SyncDownloadResponse = serde_json::from_str(with_failed).unwrap();
+        assert_eq!(r2.failed.len(), 1);
+        assert_eq!(r2.failed[0].id.as_deref(), Some("99"));
+        assert_eq!(r2.failed[0].client_id.as_deref(), Some("12"));
+        assert!(r2.failed[0].reason.is_none());
     }
 
     /// 测试 CalendarDTO 序列化

@@ -21,7 +21,7 @@
         data-tab="精简日历"
         data-visible="true"
       >
-        <CalendarDisplayTab />
+        <PopupTab />
       </div>
 
       <!-- 3. 外观 Tab (测试环境兼容) -->
@@ -81,6 +81,7 @@
 import { ref } from 'vue'
 import SettingsTabs from '../components/settings/SettingsTabs.vue'
 import CalendarDisplayTab from '../components/settings/CalendarDisplayTab.vue'
+import PopupTab from '../components/settings/PopupTab.vue'
 import ReminderTab from '../components/settings/ReminderTab.vue'
 import HolidayTab from '../components/settings/HolidayTab.vue'
 import AboutTab from '../components/settings/AboutTab.vue'

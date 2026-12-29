@@ -1,6 +1,10 @@
 /**
  * SSO 会话协调器
  *
+ * 注意：0.3.0 起跨子域 Appwrite Bearer JWT 架构停用同根域 Cookie SSO
+ * （webCapabilities.hasSsoLogin = false，detectSsoSession 恒返回未登录）。
+ * 本类仅为兼容既有接口与单元测试保留，默认不再被启动。
+ *
  * 负责协调 Web 端 SSO 会话的三大检测机制：
  * 1. visibilitychange 事件：标签页切回前台时立即重新校验登录态
  * 2. 定时轮询：跨子域场景下 BroadcastChannel 不可用时的兜底机制

@@ -1,596 +1,524 @@
-// 桌面端 Session 中转 OAuth 登录模块
-// 使用 PKCE + 后台轮询机制实现安全的桌面端 OAuth 登录流程
-//
-// 流程概述：
-// 1. 生成 PKCE 密钥对（verifier + challenge）
-// 2. POST /auth/client/session 创建会话，携带 provider 和 code_challenge
-// 3. 打开浏览器到 Web 端登录页（携带 session_id 和 provider）
-// 4. 后台轮询 GET /auth/client/session/{id}（携带 X-Client-Verifier 头）
-// 5. 用户在浏览器中完成 OAuth 授权后，轮询获取到 CONFIRMED 状态
-// 6. 保存 Token 到本地数据库，通知前端登录成功
+// 桌面端 Appwrite 原生 OAuth 登录模块
+// 流程：本地 127.0.0.1 随机端口监听 → 打开浏览器走 Appwrite 原生 OAuth2 Token 授权
+// → 回调拿到 tokenId + secret → 调用后端 /auth/oauth-exchange 换取业务 Token → 落盘并返回前端。
+// 全程单次 invoke await 完成，无后台轮询与跨进程事件状态机。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use tauri::{Emitter, Manager};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::pkce::PkcePair;
-use crate::auth::token::TokenStore;
+use crate::api::CalendarApi;
+use crate::auth::oauth::OAuthService;
+use crate::auth::token::{TokenInfo, TokenStore};
 use crate::db::connection::DatabaseConnection;
 
-/// 全局 OAuth 进行中标志（防重入）
+/// Appwrite API Endpoint（与线上项目一致）
+pub const DEFAULT_APPWRITE_ENDPOINT: &str = "https://app.menghuan.life/v1";
+/// Appwrite 项目 ID
+pub const DEFAULT_APPWRITE_PROJECT_ID: &str = "6b32593800118b039205";
+/// OAuth 整体超时（5 分钟）
+pub const OAUTH_TIMEOUT_SECS: u64 = 5 * 60;
+/// 单次连接请求头读取超时，防止浏览器预连接挂住监听
+const CONN_READ_TIMEOUT_SECS: u64 = 15;
+/// 单次 HTTP 请求最大读取字节数
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+
+/// 全局防重入标志
 static OAUTH_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+/// 当前进行中的 OAuth 取消令牌
+static OAUTH_CANCEL_TOKEN: Mutex<Option<CancellationToken>> = Mutex::new(None);
 
-/// 轮询间隔（毫秒）
-const POLL_INTERVAL_MS: u64 = 2000;
+/// 流程退出时自动释放防重入标志并清理取消令牌（处理 panic/提前 return 之外的正常与取消路径）
+struct OAuthInProgressGuard;
 
-/// 限速后的轮询间隔（毫秒）
-const RATE_LIMIT_INTERVAL_MS: u64 = 5000;
-
-/// 网络错误重试间隔（毫秒）
-const NETWORK_ERROR_INTERVAL_MS: u64 = 3000;
-
-/// 最大轮询次数（2秒 × 150 = 5 分钟超时）
-const MAX_POLL_COUNT: u32 = 150;
-
-/// Session 状态响应
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct SessionStatus {
-    /// 会话状态：PENDING / AUTHORIZING / CONFIRMED / FAILED / EXPIRED
-    pub status: String,
-    /// 访问令牌（CONFIRMED 时存在）
-    pub access_token: Option<String>,
-    /// 刷新令牌（CONFIRMED 时存在）
-    pub refresh_token: Option<String>,
-    /// 用户 ID（CONFIRMED 时存在）
-    pub user_id: Option<i64>,
-    /// 过期时间秒数（CONFIRMED 时存在）
-    pub expires_in: Option<i64>,
-}
-
-/// 创建 OAuth session 的请求体
-#[derive(Debug, serde::Serialize)]
-struct CreateSessionRequest {
-    provider: String,
-    code_challenge: String,
-}
-
-/// 创建 OAuth session 的响应体
-#[derive(Debug, serde::Deserialize)]
-struct CreateSessionResponse {
-    session_id: String,
-    #[allow(dead_code)]
-    expires_in: i64,
-}
-
-/// API 通用响应包装
-#[derive(Debug, serde::Deserialize)]
-struct ApiResponse<T> {
-    code: i64,
-    data: T,
-}
-
-/// API 错误响应
-#[derive(Debug, serde::Deserialize)]
-struct ApiErrorResponse {
-    #[allow(dead_code)]
-    code: i64,
-    message: Option<String>,
-}
-
-/// 创建 OAuth session 并启动后台轮询
-///
-/// 1. 检查是否已有 OAuth 流程在进行中（防重入）
-/// 2. 生成 PKCE 密钥对
-/// 3. 调用后端 API 创建 session
-/// 4. 打开浏览器到登录页
-/// 5. 启动后台轮询任务
-/// 6. 返回 session_id
-pub async fn start_oauth(
-    provider: &str,
-    api_base_url: &str,
-    platform_url: &str,
-    app: tauri::AppHandle,
-    cancel_token: CancellationToken,
-) -> Result<String, String> {
-    // 1. 检查防重入
-    if OAUTH_IN_PROGRESS.load(Ordering::SeqCst) {
-        return Err("OAuth 登录流程已在进行中，请先取消或等待完成".to_string());
-    }
-    OAUTH_IN_PROGRESS.store(true, Ordering::SeqCst);
-
-    // 2. 生成 PKCE 密钥对
-    let pkce = PkcePair::new();
-    let code_verifier = pkce.verifier;
-    let code_challenge = pkce.challenge_hex;
-
-    log::info!("[desktop_oauth] 启动 OAuth 登录, provider: {}", provider);
-
-    // 3. 调用后端 API 创建 session
-    let client = reqwest::Client::new();
-    let create_url = format!("{}/auth/client/session", api_base_url);
-    let create_body = CreateSessionRequest {
-        provider: provider.to_string(),
-        code_challenge,
-    };
-
-    let response = client
-        .post(&create_url)
-        .json(&create_body)
-        .send()
-        .await
-        .map_err(|e| {
-            OAUTH_IN_PROGRESS.store(false, Ordering::SeqCst);
-            format!("创建 OAuth session 失败: {}", e)
-        })?;
-
-    let status_code = response.status();
-    let response_text = response.text().await.map_err(|e| {
+impl Drop for OAuthInProgressGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = OAUTH_CANCEL_TOKEN.lock() {
+            *guard = None;
+        }
         OAUTH_IN_PROGRESS.store(false, Ordering::SeqCst);
-        format!("读取 session 响应失败: {}", e)
+    }
+}
+
+/// 取消正在进行的桌面 OAuth 登录
+pub fn cancel_pending_oauth() -> bool {
+    if let Ok(guard) = OAUTH_CANCEL_TOKEN.lock() {
+        if let Some(token) = guard.as_ref() {
+            token.cancel();
+            return true;
+        }
+    }
+    false
+}
+
+/// 获取 Appwrite 项目 ID（优先环境变量）
+fn appwrite_project_id() -> String {
+    std::env::var("APPWRITE_PROJECT_ID")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_APPWRITE_PROJECT_ID.to_string())
+}
+
+/// 构造与 Appwrite JS SDK `account.createOAuth2Token` 一致的授权 URL
+pub fn build_appwrite_oauth_url(
+    endpoint: &str,
+    project_id: &str,
+    redirect_url: &str,
+    state: &str,
+) -> String {
+    let base = format!(
+        "{}/account/tokens/oauth2/github",
+        endpoint.trim_end_matches('/')
+    );
+    let mut url = url::Url::parse(&base).expect("Appwrite endpoint 必须是合法 URL");
+    url.query_pairs_mut()
+        .append_pair("project", project_id)
+        .append_pair("success", redirect_url)
+        .append_pair("failure", redirect_url)
+        .append_pair("state", state);
+    url.to_string()
+}
+
+/// 构造友好的 HTML 响应（关闭连接，浏览器展示结果）
+fn html_response(status_line: &str, title: &str, detail: &str) -> Vec<u8> {
+    let body = format!(
+        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>{}</title></head>\
+         <body style=\"font-family:sans-serif;text-align:center;padding-top:80px\">\
+         <h2>{}</h2><p>{}</p></body></html>",
+        title, title, detail
+    );
+    format!(
+        "HTTP/1.1 {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status_line,
+        body.len(),
+        body
+    )
+    .into_bytes()
+}
+
+/// 对纯文本做 HTML 转义，避免错误参数回显造成注入
+fn escape_html(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// 从 HTTP 请求行解析 Appwrite OAuth 回调参数
+///
+/// 兼容 `tokenId` 或 `userId` 两种参数名，校验 state（回调带 state 时必须严格相等），
+/// 返回 `(user_id_or_token_id, secret)`。
+pub fn parse_callback_request(
+    request: &str,
+    expected_state: &str,
+) -> Result<(String, String), String> {
+    let first_line = request.lines().next().unwrap_or("");
+    let path = first_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| "无效的 OAuth 回调请求".to_string())?;
+    let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
+
+    let mut token_id: Option<String> = None;
+    let mut secret: Option<String> = None;
+    let mut state: Option<String> = None;
+    let mut error: Option<String> = None;
+
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "tokenId" if token_id.is_none() => token_id = Some(value.into_owned()),
+            "userId" if token_id.is_none() => token_id = Some(value.into_owned()),
+            "secret" if secret.is_none() => secret = Some(value.into_owned()),
+            "state" => state = Some(value.into_owned()),
+            "error" => error = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+
+    if let Some(err) = error.filter(|e| !e.is_empty()) {
+        return Err(format!("OAuth 授权失败: {}", err));
+    }
+
+    if let Some(cb_state) = state {
+        if cb_state != expected_state {
+            return Err("OAuth state 不匹配，可能遭受 CSRF 攻击".to_string());
+        }
+    }
+
+    let user_id = token_id.filter(|v| !v.is_empty()).ok_or_else(|| {
+        "回调缺少 tokenId/userId 参数".to_string()
+    })?;
+    let secret = secret.filter(|v| !v.is_empty()).ok_or_else(|| {
+        "回调缺少 secret 参数".to_string()
     })?;
 
-    if !status_code.is_success() {
-        OAUTH_IN_PROGRESS.store(false, Ordering::SeqCst);
-        // 尝试解析错误消息
-        if let Ok(err_resp) = serde_json::from_str::<ApiErrorResponse>(&response_text) {
-            return Err(format!(
-                "创建 OAuth session 失败 (code={}): {}",
-                err_resp.code,
-                err_resp.message.unwrap_or_else(|| "未知错误".to_string())
-            ));
+    Ok((user_id, secret))
+}
+
+/// 读取一次 HTTP 请求头（带超时与大小上限），返回请求文本
+async fn read_request_head(stream: &mut TcpStream) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let read_future = tokio::time::timeout(
+            Duration::from_secs(CONN_READ_TIMEOUT_SECS),
+            stream.read(&mut chunk),
+        );
+        let n = read_future
+            .await
+            .map_err(|_| "读取回调请求超时".to_string())?
+            .map_err(|e| format!("读取回调请求失败: {}", e))?;
+        if n == 0 {
+            return Ok(String::new());
         }
-        return Err(format!(
-            "创建 OAuth session 失败 (HTTP {}): {}",
-            status_code, response_text
-        ));
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n") {
+            break;
+        }
+        if buf.len() > MAX_REQUEST_BYTES {
+            return Err("回调请求头过大".to_string());
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// 等待本地 HTTP 回调（支持取消、超时、跳过浏览器预连接）
+pub async fn wait_for_callback(
+    listener: TcpListener,
+    expected_state: &str,
+    cancel_token: &CancellationToken,
+    timeout_duration: Duration,
+) -> Result<(String, String), String> {
+    let listen_future = async {
+        loop {
+            // 取消信号同时作用于 accept 与读取请求头，确保取消立即关闭 listener
+            let accept_result = tokio::select! {
+                _ = cancel_token.cancelled() => return Err("OAuth 登录已取消".to_string()),
+                res = listener.accept() => res,
+            };
+            let (mut stream, _) = accept_result.map_err(|e| format!("接受回调连接失败: {}", e))?;
+
+            let read_result = tokio::select! {
+                _ = cancel_token.cancelled() => return Err("OAuth 登录已取消".to_string()),
+                res = read_request_head(&mut stream) => res,
+            };
+            let request = match read_result {
+                Ok(req) => req,
+                Err(_) => continue, // 预连接/空连接/超时连接直接跳过
+            };
+            if request.trim().is_empty() {
+                continue;
+            }
+
+            let (is_get_callback, parse_result) = {
+                let first = request.lines().next().unwrap_or("");
+                let is_get = first.starts_with("GET ");
+                (is_get, parse_callback_request(&request, expected_state))
+            };
+
+            if !is_get_callback {
+                let _ = stream.write_all(&html_response("400 Bad Request", "无效请求", "请使用浏览器完成授权")).await;
+                continue;
+            }
+
+            match parse_result {
+                Ok(credentials) => {
+                    let html = html_response(
+                        "200 OK",
+                        "授权成功",
+                        "请返回小河日历应用，此页面可以关闭",
+                    );
+                    let _ = stream.write_all(&html).await;
+                    let _ = stream.flush().await;
+                    return Ok(credentials);
+                }
+                Err(msg) => {
+                    let escaped = escape_html(&msg);
+                    let html = html_response("400 Bad Request", "授权失败", &escaped);
+                    let _ = stream.write_all(&html).await;
+                    let _ = stream.flush().await;
+                    return Err(msg);
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = cancel_token.cancelled() => Err("OAuth 登录已取消".to_string()),
+        result = tokio::time::timeout(timeout_duration, listen_future) => {
+            result.map_err(|_| "OAuth 授权超时（5 分钟未完成），请重试".to_string())?
+        }
+    }
+}
+
+/// 执行 Appwrite 原生 OAuth 回调流程，返回 `(user_id, secret)`
+async fn perform_native_oauth_callback(
+    provider: &str,
+    cancel_token: &CancellationToken,
+) -> Result<(String, String), String> {
+    if provider != "github" {
+        return Err(format!("不支持的 OAuth 提供商: {}（当前仅支持 github）", provider));
     }
 
-    let api_response: ApiResponse<CreateSessionResponse> =
-        serde_json::from_str(&response_text).map_err(|e| {
-            OAUTH_IN_PROGRESS.store(false, Ordering::SeqCst);
-            format!("解析 session 响应失败: {}", e)
-        })?;
+    // 绑定 IPv4 回环随机端口，避免 localhost 被浏览器优先解析到 IPv6 ::1
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("启动本地 OAuth 回调监听失败: {}", e))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("获取本地回调端口失败: {}", e))?
+        .port();
+    let redirect_url = format!("http://127.0.0.1:{}/callback", port);
+    let state = OAuthService::generate_state();
+    let endpoint = std::env::var("APPWRITE_ENDPOINT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_APPWRITE_ENDPOINT.to_string());
+    let auth_url = build_appwrite_oauth_url(&endpoint, &appwrite_project_id(), &redirect_url, &state);
 
-    if api_response.code != 0 {
-        OAUTH_IN_PROGRESS.store(false, Ordering::SeqCst);
-        return Err(format!(
-            "创建 OAuth session 失败 (code={})",
-            api_response.code
-        ));
+    log::info!("[desktop_oauth] Appwrite OAuth 监听已启动: {}", redirect_url);
+    open::that(&auth_url).map_err(|e| format!("打开系统浏览器失败: {}", e))?;
+
+    wait_for_callback(listener, &state, cancel_token, Duration::from_secs(OAUTH_TIMEOUT_SECS)).await
+}
+
+/// 执行 Appwrite 原生 OAuth 登录并换取业务 Token（内存 token 由 api_client.oauth_exchange 设置）
+pub async fn login_with_appwrite_oauth(
+    provider: &str,
+    api_client: &Arc<dyn CalendarApi>,
+) -> Result<crate::api::AuthResponse, String> {
+    if OAUTH_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("已有进行中的登录".to_string());
+    }
+    let cancel_token = CancellationToken::new();
+    if let Ok(mut guard) = OAUTH_CANCEL_TOKEN.lock() {
+        *guard = Some(cancel_token.clone());
+    }
+    let _guard = OAuthInProgressGuard;
+
+    let (user_id, secret) = tokio::select! {
+        _ = cancel_token.cancelled() => return Err("OAuth 登录已取消".to_string()),
+        res = perform_native_oauth_callback(provider, &cancel_token) => res?,
+    };
+
+    // 换取业务 Token 阶段同样响应取消
+    let response = tokio::select! {
+        _ = cancel_token.cancelled() => return Err("OAuth 登录已取消".to_string()),
+        res = api_client.oauth_exchange(&user_id, &secret) => res.map_err(|e| format!("GitHub OAuth 登录失败: {}", e))?,
+    };
+
+    Ok(response)
+}
+
+/// 持久化登录结果（保存 Token 到 SQLite、拉取 profile 并 upsert local_users）
+/// 与 `auth_login` 保持一致，但保存 Token 失败或 profile 失败均明确报错并清理残留凭据。
+pub async fn persist_oauth_login(
+    response: &crate::api::AuthResponse,
+    api_client: &Arc<dyn CalendarApi>,
+    db: &Mutex<DatabaseConnection>,
+) -> Result<serde_json::Value, String> {
+    let token_store = TokenStore::new();
+    let token_info = TokenInfo {
+        access_token: response.access_token.clone(),
+        refresh_token: response.refresh_token.clone(),
+        expires_at: chrono::Utc::now().timestamp_millis() + response.expires_in * 1000,
+        user_id: response.user_id,
+    };
+    {
+        let db_conn = db.lock().map_err(|e| format!("数据库锁获取失败: {}", e))?;
+        let conn = db_conn.get_connection();
+        token_store
+            .save_tokens(&conn, &token_info)
+            .map_err(|e| format!("登录凭据保存失败: {}", e))?;
+        log::info!("[desktop_oauth] 已保存 Token 到数据库 (user_id={})", response.user_id);
     }
 
-    let session_id = api_response.data.session_id;
-    log::info!("[desktop_oauth] Session 创建成功: {}", session_id);
-
-    // 4. 构造浏览器 URL 并打开
-    let browser_url = format!(
-        "{}/client-login?session_id={}&provider={}",
-        platform_url, session_id, provider
-    );
-
-    match open::that(&browser_url) {
-        Ok(_) => log::info!("[desktop_oauth] 已打开浏览器进行 OAuth 授权"),
+    match api_client.get_profile().await {
+        Ok(profile) => {
+            let db_conn = db.lock().map_err(|e| format!("数据库锁获取失败: {}", e))?;
+            let now = chrono::Utc::now().timestamp();
+            db_conn
+                .execute(|conn| {
+                    conn.execute("UPDATE local_users SET is_current = 0 WHERE is_current = 1", [])
+                })
+                .map_err(|e| format!("更新本地用户状态失败: {}", e))?;
+            db_conn
+                .execute(|conn| {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO local_users (user_id, email, display_name, is_current, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        rusqlite::params![profile.id, profile.email, profile.display_name, 1, now, now],
+                    )
+                })
+                .map_err(|e| format!("保存本地用户失败: {}", e))?;
+        }
         Err(e) => {
-            // 打开浏览器失败不是致命错误，用户可以手动打开
-            log::warn!("[desktop_oauth] 打开浏览器失败: {}，用户可手动访问: {}", e, browser_url);
+            log::error!("[desktop_oauth] 获取用户资料失败: {}, 清除已设置的 Token", e);
+            clear_client_token(api_client).await;
+            if let Ok(db_conn) = db.lock() {
+                let _ = token_store.delete_tokens(&db_conn.get_connection(), response.user_id);
+            }
+            return Err(format!("登录成功但获取用户信息失败: {}", e));
         }
     }
 
-    // 5. 启动后台轮询任务
-    let poll_provider = provider.to_string();
-    let poll_api_base_url = api_base_url.to_string();
-    let poll_session_id = session_id.clone();
-    let poll_app = app.clone();
-    let poll_cancel_token = cancel_token.clone();
+    serde_json::to_value(response).map_err(|e| format!("序列化失败: {}", e))
+}
 
-    tokio::spawn(async move {
-        poll_oauth_session(
-            poll_app,
-            poll_session_id,
-            code_verifier,
-            poll_api_base_url,
-            poll_cancel_token,
-            poll_provider,
+/// 清除客户端内存中的 Token
+async fn clear_client_token(api_client: &Arc<dyn CalendarApi>) {
+    if let Some(proxy) = api_client
+        .as_ref()
+        .as_any()
+        .downcast_ref::<crate::api::ProxyApiClient>()
+    {
+        proxy.clear_inner_token().await;
+    } else if let Some(real_client) = api_client
+        .as_ref()
+        .as_any()
+        .downcast_ref::<crate::api::RealApiClient>()
+    {
+        real_client.clear_auth_token().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    /// 构造带查询参数的 GET 请求
+    fn build_request(query: &str) -> String {
+        format!("GET /callback?{} HTTP/1.1\r\nHost: 127.0.0.1:1234\r\n\r\n", query)
+    }
+
+    #[test]
+    fn test_build_appwrite_oauth_url() {
+        let url = build_appwrite_oauth_url(
+            "https://app.menghuan.life/v1/",
+            "proj123",
+            "http://127.0.0.1:54321/callback",
+            "state-abc",
+        );
+        assert!(url.starts_with("https://app.menghuan.life/v1/account/tokens/oauth2/github?"));
+        let parsed = url::Url::parse(&url).unwrap();
+        let params: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(params.get("project").map(String::as_str), Some("proj123"));
+        assert_eq!(
+            params.get("success").map(String::as_str),
+            Some("http://127.0.0.1:54321/callback")
+        );
+        assert_eq!(
+            params.get("failure").map(String::as_str),
+            Some("http://127.0.0.1:54321/callback")
+        );
+        assert_eq!(params.get("state").map(String::as_str), Some("state-abc"));
+    }
+
+    #[test]
+    fn test_parse_token_id_and_percent_encoded_secret() {
+        let req = build_request("tokenId=uid-1&secret=a%2Bb%3D%3D&state=st-1");
+        let (uid, secret) = parse_callback_request(&req, "st-1").unwrap();
+        assert_eq!(uid, "uid-1");
+        assert_eq!(secret, "a+b==");
+    }
+
+    #[test]
+    fn test_parse_user_id_compatible() {
+        let req = build_request("userId=uid-2&secret=sec-2&state=st-2");
+        let (uid, secret) = parse_callback_request(&req, "st-2").unwrap();
+        assert_eq!(uid, "uid-2");
+        assert_eq!(secret, "sec-2");
+    }
+
+    #[test]
+    fn test_state_mismatch_rejected() {
+        let req = build_request("tokenId=uid-1&secret=sec-1&state=evil");
+        let err = parse_callback_request(&req, "expected").unwrap_err();
+        assert!(err.contains("state 不匹配"), "实际错误: {}", err);
+    }
+
+    #[test]
+    fn test_error_param_rejected() {
+        let req = build_request("error=access_denied&error_description=nope");
+        let err = parse_callback_request(&req, "st").unwrap_err();
+        assert!(err.contains("access_denied"));
+    }
+
+    #[test]
+    fn test_missing_secret_rejected() {
+        let req = build_request("tokenId=uid-1&state=st");
+        assert!(parse_callback_request(&req, "st").is_err());
+    }
+
+    /// 启动测试监听器并发送一次请求，验证完整 HTTP 回调处理
+    async fn run_single_http_exchange(raw_request: &str, expected_state: &str) -> (Result<(String, String), String>, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let state = expected_state.to_string();
+        let handle = tokio::spawn(async move {
+            wait_for_callback(listener, &state, &cancel, Duration::from_secs(5)).await
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(raw_request.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        let result = handle.await.unwrap();
+        (result, String::from_utf8_lossy(&resp).into_owned())
+    }
+
+    #[tokio::test]
+    async fn test_http_callback_success_returns_html() {
+        let (result, resp) = run_single_http_exchange(
+            &build_request("tokenId=t-99&secret=s-99&state=ok-state"),
+            "ok-state",
         )
         .await;
-    });
+        assert_eq!(result.unwrap(), ("t-99".to_string(), "s-99".to_string()));
+        assert!(resp.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(resp.contains("授权成功") && resp.contains("请返回小河日历应用，此页面可以关闭"));
+    }
 
-    // 6. 返回 session_id
-    Ok(session_id)
-}
+    #[tokio::test]
+    async fn test_http_callback_state_mismatch_closes_listener() {
+        let (result, resp) = run_single_http_exchange(
+            &build_request("tokenId=t&secret=s&state=wrong"),
+            "right",
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(resp.contains("400 Bad Request"));
+        assert!(resp.contains("授权失败"));
+    }
 
-/// 取消 OAuth 登录
-pub fn cancel_oauth(cancel_token: &CancellationToken) {
-    cancel_token.cancel();
-    log::info!("[desktop_oauth] 用户取消 OAuth 登录");
-}
+    #[tokio::test]
+    async fn test_http_callback_cancel_immediate() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_clone.cancel();
+        });
+        let start = std::time::Instant::now();
+        let result = wait_for_callback(listener, "st", &cancel, Duration::from_secs(60)).await;
+        assert_eq!(result.unwrap_err(), "OAuth 登录已取消");
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
 
-/// 后台轮询 session 状态
-///
-/// 以固定间隔轮询后端 API，根据 session 状态执行相应操作：
-/// - PENDING/AUTHORIZING：继续等待
-/// - CONFIRMED：保存 Token，通知前端登录成功
-/// - FAILED/EXPIRED：通知前端登录失败
-/// - 网络错误：重试
-/// - 取消：通知前端已取消
-/// - 超时：通知前端超时
-async fn poll_oauth_session(
-    app: tauri::AppHandle,
-    session_id: String,
-    code_verifier: String,
-    api_base_url: String,
-    cancel_token: CancellationToken,
-    provider: String,
-) {
-    let client = reqwest::Client::new();
-    let poll_url = format!("{}/auth/client/session/{}", api_base_url, session_id);
-    let mut poll_count: u32 = 0;
-
-    // 发出初始状态事件
-    let _ = app.emit(
-        "oauth-status-change",
-        serde_json::json!({ "status": "PENDING" }),
-    );
-
-    loop {
-        // 检查取消信号
-        if cancel_token.is_cancelled() {
-            log::info!("[desktop_oauth] OAuth 登录已取消 (session_id={})", session_id);
-            let _ = app.emit(
-                "oauth-status-change",
-                serde_json::json!({ "status": "CANCELLED" }),
-            );
-            OAUTH_IN_PROGRESS.store(false, Ordering::SeqCst);
-            return;
-        }
-
-        // 检查超时
-        poll_count += 1;
-        if poll_count > MAX_POLL_COUNT {
-            log::warn!("[desktop_oauth] OAuth 登录轮询超时 (session_id={})", session_id);
-            let _ = app.emit(
-                "oauth-status-change",
-                serde_json::json!({ "status": "TIMEOUT" }),
-            );
-            OAUTH_IN_PROGRESS.store(false, Ordering::SeqCst);
-            return;
-        }
-
-        // 执行轮询请求
-        let mut next_interval = POLL_INTERVAL_MS;
-
-        match client
-            .get(&poll_url)
-            .header("X-Client-Verifier", &code_verifier)
-            .send()
-            .await
-        {
-            Ok(response) => {
-                let status_code = response.status();
-
-                // 处理限速
-                if status_code.as_u16() == 429 {
-                    log::warn!("[desktop_oauth] 轮询请求被限速，增大间隔");
-                    next_interval = RATE_LIMIT_INTERVAL_MS;
-                    tokio::time::sleep(tokio::time::Duration::from_millis(next_interval)).await;
-                    continue;
-                }
-
-                let response_text = match response.text().await {
-                    Ok(text) => text,
-                    Err(e) => {
-                        log::error!("[desktop_oauth] 读取轮询响应失败: {}", e);
-                        tokio::time::sleep(tokio::time::Duration::from_millis(NETWORK_ERROR_INTERVAL_MS)).await;
-                        continue;
-                    }
-                };
-
-                // 尝试解析为成功响应
-                if let Ok(api_response) =
-                    serde_json::from_str::<ApiResponse<SessionStatus>>(&response_text)
-                {
-                    if api_response.code != 0 {
-                        log::warn!(
-                            "[desktop_oauth] 轮询返回错误 code: {}",
-                            api_response.code
-                        );
-                        // 特定错误码处理：NotFound(40401) → EXPIRED
-                        if api_response.code == 40401 {
-                            let _ = app.emit(
-                                "oauth-status-change",
-                                serde_json::json!({ "status": "EXPIRED" }),
-                            );
-                            OAUTH_IN_PROGRESS.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                        tokio::time::sleep(tokio::time::Duration::from_millis(next_interval)).await;
-                        continue;
-                    }
-
-                    let session_status = api_response.data;
-
-                    match session_status.status.as_str() {
-                        "PENDING" | "AUTHORIZING" => {
-                            // 继续等待
-                            let _ = app.emit(
-                                "oauth-status-change",
-                                serde_json::json!({ "status": session_status.status }),
-                            );
-                        }
-                        "CONFIRMED" => {
-                            // 登录成功，保存 Token 和用户信息
-                            log::info!(
-                                "[desktop_oauth] OAuth 登录成功 (session_id={}, user_id={})",
-                                session_id,
-                                session_status.user_id.unwrap_or(0)
-                            );
-
-                            let access_token = session_status
-                                .access_token
-                                .unwrap_or_default();
-                            let refresh_token = session_status
-                                .refresh_token
-                                .unwrap_or_default();
-                            let user_id = session_status
-                                .user_id
-                                .unwrap_or(0);
-                            let expires_in = session_status.expires_in.unwrap_or(3600);
-
-                            // 保存 Token 到 SQLite 加密存储
-                            let token_store = TokenStore::new();
-                            let token_info = crate::auth::token::TokenInfo {
-                                access_token: access_token.clone(),
-                                refresh_token: refresh_token.clone(),
-                                expires_at: chrono::Utc::now().timestamp_millis()
-                                    + expires_in * 1000,
-                                user_id,
-                            };
-
-                            // 通过 AppHandle 获取数据库状态
-                            // 注意：所有数据库操作必须在同步块内完成，不跨 await 持有锁
-                            if let Some(db) = app.try_state::<Mutex<DatabaseConnection>>() {
-                                // 保存 Token
-                                {
-                                    let db_conn = db.lock();
-                                    if let Ok(db_conn) = db_conn {
-                                        let conn = db_conn.get_connection();
-                                        if let Err(e) = token_store.save_tokens(&conn, &token_info) {
-                                            log::error!("[desktop_oauth] 保存 Token 到数据库失败: {}", e);
-                                        } else {
-                                            log::info!(
-                                                "[desktop_oauth] 已保存 Token 到数据库 (user_id={})",
-                                                user_id
-                                            );
-                                        }
-                                    }
-                                }
-                                // db_conn 在此处已释放
-
-                                // 保存用户信息到 local_users
-                                {
-                                    let now = chrono::Utc::now().timestamp();
-                                    let db_conn = db.lock();
-                                    if let Ok(db_conn) = db_conn {
-                                        let _ = db_conn.execute(|conn| {
-                                            conn.execute(
-                                                "UPDATE local_users SET is_current = 0 WHERE is_current = 1",
-                                                [],
-                                            )
-                                        });
-                                        let _ = db_conn.execute(|conn| {
-                                            conn.execute(
-                                                "INSERT OR REPLACE INTO local_users (user_id, email, display_name, is_current, created_at, updated_at)
-                                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                                                rusqlite::params![
-                                                    user_id,
-                                                    format!("oauth_{}_{}", provider, user_id),
-                                                    format!("OAuth 用户 {}", user_id),
-                                                    1,
-                                                    now,
-                                                    now,
-                                                ],
-                                            )
-                                        });
-                                    }
-                                }
-                                // db_conn 在此处已释放
-                            }
-
-                            // 设置 API 客户端 Token
-                            if let Some(api_client) = app.try_state::<std::sync::Arc<dyn crate::api::CalendarApi>>() {
-                                if let Some(proxy) = api_client
-                                    .as_ref()
-                                    .as_any()
-                                    .downcast_ref::<crate::api::ProxyApiClient>()
-                                {
-                                    proxy
-                                        .set_inner_token(
-                                            access_token.clone(),
-                                            refresh_token.clone(),
-                                            expires_in,
-                                        )
-                                        .await;
-                                    log::info!("[desktop_oauth] 已通过 ProxyApiClient 设置 Token");
-                                } else if let Some(real_client) = api_client
-                                    .as_ref()
-                                    .as_any()
-                                    .downcast_ref::<crate::api::RealApiClient>()
-                                {
-                                    real_client
-                                        .set_auth_token(
-                                            access_token.clone(),
-                                            refresh_token.clone(),
-                                            expires_in,
-                                        )
-                                        .await;
-                                    log::info!("[desktop_oauth] 已通过 RealApiClient 设置 Token");
-                                }
-
-                                // 尝试获取用户资料更新本地用户信息
-                                match api_client.get_profile().await {
-                                    Ok(profile) => {
-                                        // 更新用户信息（同步块，不跨 await 持锁）
-                                        if let Some(db) = app.try_state::<Mutex<DatabaseConnection>>() {
-                                            let now = chrono::Utc::now().timestamp();
-                                            {
-                                                let db_conn = db.lock();
-                                                if let Ok(db_conn) = db_conn {
-                                                    let _ = db_conn.execute(|conn| {
-                                                        conn.execute(
-                                                            "UPDATE local_users SET email = ?1, display_name = ?2, updated_at = ?3 WHERE user_id = ?4",
-                                                            rusqlite::params![profile.email, profile.display_name, now, profile.id],
-                                                        )
-                                                    });
-                                                }
-                                            }
-                                            // db_conn 已释放
-
-                                            // 回写可能刷新后的 Token
-                                            // 先获取新的 Token（可能触发 await），再写入数据库
-                                            let new_token_info = if let Some(proxy) = api_client
-                                                .as_ref()
-                                                .as_any()
-                                                .downcast_ref::<crate::api::ProxyApiClient>()
-                                            {
-                                                proxy.get_inner_token().await.map(|current_token| {
-                                                    crate::auth::token::TokenInfo {
-                                                        access_token: current_token.access_token,
-                                                        refresh_token: current_token.refresh_token,
-                                                        expires_at: current_token.expires_at,
-                                                        user_id,
-                                                    }
-                                                })
-                                            } else if let Some(real_client) = api_client
-                                                .as_ref()
-                                                .as_any()
-                                                .downcast_ref::<crate::api::RealApiClient>()
-                                            {
-                                                real_client.get_auth_token().await.map(|current_token| {
-                                                    crate::auth::token::TokenInfo {
-                                                        access_token: current_token.access_token,
-                                                        refresh_token: current_token.refresh_token,
-                                                        expires_at: current_token.expires_at,
-                                                        user_id,
-                                                    }
-                                                })
-                                            } else {
-                                                None
-                                            };
-
-                                            // Token 获取完成后，再获取锁写入数据库
-                                            if let Some(new_token_info) = new_token_info {
-                                                let db_conn = db.lock();
-                                                if let Ok(db_conn) = db_conn {
-                                                    let conn = db_conn.get_connection();
-                                                    if let Err(e) = token_store.save_tokens(&conn, &new_token_info) {
-                                                        log::warn!("[desktop_oauth] 回写刷新后 Token 失败: {}", e);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        log::warn!("[desktop_oauth] 获取用户资料失败: {}", e);
-                                    }
-                                }
-                            }
-
-                            // 通知前端登录成功
-                            let _ = app.emit(
-                                "oauth-status-change",
-                                serde_json::json!({
-                                    "status": "CONFIRMED",
-                                    "user_id": user_id,
-                                }),
-                            );
-
-                            // 销毁 code_verifier（安全最佳实践）
-                            drop(code_verifier);
-
-                            OAUTH_IN_PROGRESS.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                        "FAILED" => {
-                            log::warn!(
-                                "[desktop_oauth] OAuth 登录失败 (session_id={})",
-                                session_id
-                            );
-                            let _ = app.emit(
-                                "oauth-status-change",
-                                serde_json::json!({ "status": "FAILED" }),
-                            );
-                            OAUTH_IN_PROGRESS.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                        "EXPIRED" => {
-                            log::warn!(
-                                "[desktop_oauth] OAuth session 已过期 (session_id={})",
-                                session_id
-                            );
-                            let _ = app.emit(
-                                "oauth-status-change",
-                                serde_json::json!({ "status": "EXPIRED" }),
-                            );
-                            OAUTH_IN_PROGRESS.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                        other => {
-                            log::warn!(
-                                "[desktop_oauth] 未知的 session 状态: {}",
-                                other
-                            );
-                            let _ = app.emit(
-                                "oauth-status-change",
-                                serde_json::json!({ "status": other }),
-                            );
-                        }
-                    }
-                } else {
-                    // 尝试解析为错误响应
-                    if let Ok(err_resp) =
-                        serde_json::from_str::<ApiErrorResponse>(&response_text)
-                    {
-                        if err_resp.code == 40401 {
-                            let _ = app.emit(
-                                "oauth-status-change",
-                                serde_json::json!({ "status": "EXPIRED" }),
-                            );
-                            OAUTH_IN_PROGRESS.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                        log::warn!(
-                            "[desktop_oauth] 轮询返回错误 (code={}): {}",
-                            err_resp.code,
-                            err_resp.message.unwrap_or_default()
-                        );
-                    } else if !status_code.is_success() {
-                        log::warn!(
-                            "[desktop_oauth] 轮询请求失败 (HTTP {})",
-                            status_code
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                // 网络错误，重试
-                log::warn!("[desktop_oauth] 轮询请求网络错误: {}", e);
-                next_interval = NETWORK_ERROR_INTERVAL_MS;
-            }
-        }
-
-        // 等待下次轮询（可被取消信号中断）
-        tokio::select! {
-            _ = tokio::time::sleep(tokio::time::Duration::from_millis(next_interval)) => {}
-            _ = cancel_token.cancelled() => {
-                log::info!("[desktop_oauth] 等待期间收到取消信号 (session_id={})", session_id);
-                let _ = app.emit(
-                    "oauth-status-change",
-                    serde_json::json!({ "status": "CANCELLED" }),
-                );
-                OAUTH_IN_PROGRESS.store(false, Ordering::SeqCst);
-                return;
-            }
-        }
+    #[test]
+    fn test_html_escape() {
+        assert_eq!(escape_html("<script>&\""), "&lt;script&gt;&amp;&quot;");
     }
 }

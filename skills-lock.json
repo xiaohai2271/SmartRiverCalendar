@@ -10,6 +10,26 @@
       "source": "blader/claudeception",
       "sourceType": "github",
       "computedHash": "7864b602f7ee7f74f7fd9265238e0b7afdf5da20e0296902eaa90486de9626aa"
+    },
+    "appwrite-typescript": {
+      "source": "appwrite/skills",
+      "sourceType": "github",
+      "computedHash": "86adcca034e995ed70cf9d47ceb89e8bc5b819867c5e8b5350ec426513ffcd7f"
+    },
+    "appwrite-rust": {
+      "source": "appwrite/skills",
+      "sourceType": "github",
+      "computedHash": "55fc6d958aa949c5d0280bf202dde97c6bad7e78fc5a45db4be15d20e20b786f"
+    },
+    "appwrite-cli": {
+      "source": "appwrite/skills",
+      "sourceType": "github",
+      "computedHash": "032418f979798c398740cc64e697fc04e100cc2fd91421f959c8c3445768336e"
+    },
+    "appwrite-python": {
+      "source": "appwrite/skills",
+      "sourceType": "github",
+      "computedHash": "00fdb3cea3c8e21e44d7bd41b7412067e5d64afadf0eccecaa448f71788e060c"
     }
   }
 }

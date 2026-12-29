@@ -1,5 +1,35 @@
 # 更新记录 (Changelog)
 
+## [0.3.0] - 2026-12-29
+
+> 本版本定位为**重构收尾、存量待办清理与健壮性加固版本**，不引入新功能需求（主题商店、意见反馈、SQLCipher 等顺延后续版本）。
+
+### 🏗️ Appwrite 重构收尾交付
+
+- **自建 Appwrite 后端全量收口**：`apps/server`（TablesDB + API Function）、`apps/web`（纯静态官网）、`apps/console`（独立用户控制台）与桌面端（Rust API/云同步/登录/OAuth/Updater）迁移统一交付
+- **自动更新源迁移**：Updater 切换至 Appwrite `/v1/updater/*`，桌面默认地址切换至 `calendar-api` / `calendar-console` 域名并自动迁移本地旧地址缓存
+- 版本号统一对齐至 `0.3.0`（桌面三处清单、Cargo.lock、子工程与前后端常量、双 CHANGELOG）
+
+### ✨ 存量未完成功能补齐
+
+- **精简面板/提醒弹窗跳转闭环**：点击新建事件、查看日程、事件详情、新建待办、查看当日待办、提醒查看，主窗口定位到对应日期并打开对应弹窗或筛选
+- **精简面板遗留项清理**：修复窗口焦点恢复时重定位导致的点击误隐藏、隐藏路径统一走 `hideCalendarPopup`、尺寸与开关设置实时广播生效、窗口区域防时钟点击穿透、菜单「查看当日待办」启用条件接通
+- **Exchange 外部日历创建事件**：`create_external_event` 与 `create_event_with_sync` 接入真实 EWS `create_event`
+
+### 🛡️ 健壮性加固
+
+- **Token 并发刷新与持久化**：Web / Console 单飞刷新 Promise（刷新失败所有并发请求统一 reject 不再永久挂起）、token 已更新时直接重试不重复刷新、`/auth/*` 不进入 401 刷新死循环、登出期间在途刷新不写回 token；Rust 刷新锁内比对旧 token 防重放，刷新成功同步回写 SQLite 防重启掉登录；服务端 refresh token 幂等宽限防并发互踢
+- **云同步数据安全**：批量同步接口不再吞掉写库失败，逐项返回 `failed` 明细；客户端遇部分失败不清理本地 `sync_log`、不推进 `last_cloud_sync_at`；修复跨设备 `client_id` 碰撞覆盖他人数据与日历兜底错挂问题
+- **桌面 OAuth 登录稳定性与原生直连**：桌面与网页 OAuth 统一走 Appwrite 原生 OAuth2 能力（移除自建 `client_sessions` 会话中转表读写、PKCE 后台轮询与控制台 `/client-login` 中转页）；桌面授权直接回跳本机 `127.0.0.1` 临时监听（支持随时取消与准确超时），凭据落盘失败如实报错不再假报成功
+- **后端与错误边界**：CORS 改为域名白名单、非业务异常不再泄露内部错误细节、外部日历拉取失败不再伪装成空列表、定时同步改为限流并发与时间预算保护且不再产生空权限数据行、批量输入长度与数值校验补齐
+
+### 🧹 项目待办清理与工程规范
+
+- **代码待办清零**：清除 `src/`、`src-tauri/src/`、`apps/` 业务代码中的 TODO/FIXME；删除无调用方的模拟同步命令（`get_all_accounts`、`sync_now`、`sync_all`、`get_sync_status`、`set_sync_interval`）与假删除命令 `delete_account`（统一走真实 `delete_db_account`），删除孤儿 `webApi.ts` 与同根域 Cookie SSO 残留开关
+- **OpenSpec 归档与分支治理**：归档已完成与被取代的历史 change（含归档 `issue-19` 精简面板收尾）；删除本地与远端残留 feature/release/test 分支，将未合入测试分支提交打 `archive/*` tag 保留；关闭积压失败的 dependabot PR 并新增月度限额的 `dependabot.yml`
+- **OAuth 统一收敛至 Appwrite 原生**：补齐线上 Appwrite 项目 OAuth 回调平台白名单（新增 `calendar-console` 与 `calendar-web` 正式域名）
+- **建立分支与版本发布规则**：`main` 开启分支保护（禁止直推/强推，必须走 PR 且状态检查通过）；新增《分支管理与版本发布规则》`docs/version-and-branching.md`、`scripts/verify-release.mjs` 与 `scripts/verify-branch.mjs` 校验脚本；CI 统一 pnpm 10 并修复手动发布误用分支名当版本号的问题
+
 ## [0.2.0] - 2026-09-13
 
 ### 🚀 新功能

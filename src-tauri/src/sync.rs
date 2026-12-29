@@ -456,7 +456,7 @@ impl SyncEngine {
         start_time: i64,
         end_time: i64,
     ) -> Result<HashMap<i64, Vec<SyncEventData>>, String> {
-        let client = EwsClient::new(server_url.to_string(), username.to_string(), password.to_string());
+        let client = EwsClient::from_server_or_email(server_url, username, password).await?;
 
         self.emit_progress(SyncProgress {
             account_id: "exchange".to_string(),

@@ -20,7 +20,7 @@ export const webCapabilities: PlatformCapabilities = {
   hasMinimizeToTray: false,
   hasProxySettings: false,
   hasOAuthCallback: false,
-  hasSsoLogin: true,
+  hasSsoLogin: false,
   hasBackgroundSync: false,
   hasIncrementalSync: false,
   hasClientConflictResolution: false,

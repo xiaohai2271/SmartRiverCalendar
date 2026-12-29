@@ -11,13 +11,14 @@
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { useCalendarStore } from '@/stores/calendar'
+import { useTodoStore } from '@/stores/todo'
 import { usePopupSettingsStore } from '@/stores/popupSettings'
 import { useSettingsStore } from '@/stores/settings'
 import { usePlatform } from '@/platform/provider'
 import { emit as tauriEmit } from '@tauri-apps/api/event'
-import { setPopupWindowSize } from '@/composables/useCalendarPopup'
+import { setPopupWindowSize, hideCalendarPopup, syncPopupWindowRectFromWindow } from '@/composables/useCalendarPopup'
 import { onSettingsChange } from '@/utils/broadcast'
-import type { PopupNavigationPayload, CalendarEvent, PopupWindowSize } from '@/types'
+import type { PopupNavigationPayload, CalendarEvent, PopupWindowSize, PopupSettings } from '@/types'
 
 // 子组件
 import PopupDateInfo from '@/components/popup/PopupDateInfo.vue'
@@ -28,6 +29,7 @@ import PopupContextMenu from '@/components/popup/PopupContextMenu.vue'
 
 // Store 实例
 const calendarStore = useCalendarStore()
+const todoStore = useTodoStore()
 const popupSettings = usePopupSettingsStore()
 const settingsStore = useSettingsStore()
 
@@ -90,8 +92,11 @@ const hasEventsOnSelectedDate = computed(() => {
 // 当前日期是否有待办
 const hasTodosOnSelectedDate = computed(() => {
   if (!contextMenuDate.value) return false
-  // 待办功能暂不支持（需要 todoStore 集成）
-  return false
+  const targetDate = contextMenuDate.value
+  return todoStore.todos.some(todo => {
+    if (todo.completed || !todo.dueDate) return false
+    return formatDateToString(new Date(todo.dueDate)) === targetDate
+  })
 })
 
 // ==================== 日期工具函数 ====================
@@ -117,8 +122,8 @@ async function applyWindowSize(size?: PopupWindowSize): Promise<void> {
   currentSize.value = targetSize
 
   try {
-    await setPopupWindowSize(targetSize)
-    // key 属性会自动触发组件重新渲染，无需额外强制重绘
+    // 只在尺寸确实变化时调整，且不因普通聚焦/应用尺寸把窗口重定位到右下角
+    await setPopupWindowSize(targetSize, { onlyIfChanged: true, reposition: false })
     console.log(`[CalendarPopup] 已应用窗口尺寸: ${targetSize}`)
   } catch (error) {
     console.error('[CalendarPopup] 应用窗口尺寸失败:', error)
@@ -252,9 +257,8 @@ async function navigateToMain(payload: PopupNavigationPayload) {
     // 发送事件到主窗口
     await tauriEmit('popup-navigate', payload)
 
-    // 隐藏弹出窗口
-    const window = getCurrentWebviewWindow()
-    await window.hide()
+    // 统一走 hideCalendarPopup（同步托盘菜单 checked、区域矩形与过渡状态）
+    await hideCalendarPopup({ force: true })
   } catch (error) {
     console.error('[CalendarPopup] 导航到主界面失败:', error)
   }
@@ -275,7 +279,7 @@ function handleKeydown(e: KeyboardEvent) {
   switch (e.key) {
     case 'Escape':
       // Escape 键关闭弹出窗口
-      getCurrentWebviewWindow().hide()
+      void hideCalendarPopup({ force: true })
       break
     
     case 'ArrowLeft':
@@ -361,18 +365,112 @@ async function loadData() {
   }
   
   // 重新加载 popupSettings（响应主窗口设置变更）
-  popupSettings.loadPopupSettings()
+  await popupSettings.loadPopupSettings()
+
+  // 加载待办数据（弹窗窗口拥有独立 Pinia，需在本窗口初始化）
+  try {
+    if (!todoStore.isInitialized) {
+      await todoStore.initialize()
+    }
+  } catch (error) {
+    console.error('[CalendarPopup] 初始化待办数据失败:', error)
+  }
 }
 
 // ==================== 生命周期 ====================
+
+/** 失焦自动隐藏防抖延迟（屏蔽 Windows 点击控件时的短暂焦点弹跳） */
+const FOCUS_LOSS_HIDE_DELAY = 150
+/** 窗口刚挂载后的保护窗口期（忽略启动阶段初始 blur） */
+const OPEN_FOCUS_PROTECT_MS = 300
+
+const KNOWN_POPUP_SETTING_KEYS: (keyof PopupSettings)[] = [
+  'popupShowLunar',
+  'popupShowLunarFestival',
+  'popupShowSolarTerm',
+  'popupShowHoliday',
+  'popupShowEvents',
+  'popupCalendarShowLunar',
+  'popupWindowSize'
+]
 
 // 焦点变化监听器清理函数
 let unlistenFocus: (() => void) | null = null
 
 // 设置变更监听器清理函数
 let unlistenSettings: (() => void) | null = null
+let blurHideTimer: ReturnType<typeof setTimeout> | null = null
+let mountedAt = 0
+let isUnmounted = false
+
+function clearBlurHideTimer() {
+  if (blurHideTimer) {
+    clearTimeout(blurHideTimer)
+    blurHideTimer = null
+  }
+}
+
+/**
+ * 处理窗口焦点变化（抽为可测试函数逻辑）
+ */
+async function handleWindowFocusChange(win: ReturnType<typeof getCurrentWebviewWindow>, focused: boolean) {
+  if (focused) {
+    clearBlurHideTimer()
+    if (isUnmounted) return
+    // 重新加载数据（不重复调用 setFocus，避免焦点死循环）
+    loadData()
+    await applyPopupTheme()
+    applyWindowSize()
+    // 窗口尺寸/位置若因外部调整变化，同步区域矩形
+    await syncPopupWindowRectFromWindow(win)
+    return
+  }
+
+  // 刚打开/挂载窗口的短暂保护期不响应初始 blur
+  if (Date.now() - mountedAt < OPEN_FOCUS_PROTECT_MS) {
+    return
+  }
+
+  clearBlurHideTimer()
+  blurHideTimer = setTimeout(async () => {
+    blurHideTimer = null
+    if (isUnmounted) return
+    try {
+      // 延迟后复核仍为失焦状态才隐藏，屏蔽短暂焦点弹跳
+      if (!(await win.isFocused())) {
+        await hideCalendarPopup({ force: true })
+      }
+    } catch (error) {
+      console.warn('[CalendarPopup] 失焦自动隐藏检查失败:', error)
+    }
+  }, FOCUS_LOSS_HIDE_DELAY)
+}
+
+/**
+ * 处理设置变更广播（所有 PopupSettings 键实时写回内存 store）
+ */
+function handleSettingsBroadcast(key: string, value: unknown) {
+  console.log(`[CalendarPopup] 收到设置变更广播: ${key} =`, value)
+
+  if (key === 'theme' && typeof value === 'string') {
+    applyPopupTheme(value as 'light' | 'dark' | 'auto')
+    return
+  }
+
+  if ((KNOWN_POPUP_SETTING_KEYS as string[]).includes(key)) {
+    const typedKey = key as keyof PopupSettings
+    if (typedKey === 'popupWindowSize' && typeof value === 'string') {
+      popupSettings.settings.popupWindowSize = value as PopupWindowSize
+      // watch 会检测 newSize !== currentSize 自动调用 applyWindowSize
+    } else if (typedKey !== 'popupWindowSize' && typeof value === 'boolean') {
+      popupSettings.settings[typedKey] = value
+    }
+  }
+}
 
 onMounted(async () => {
+  mountedAt = Date.now()
+
   // 加载数据
   await loadData()
 
@@ -389,40 +487,19 @@ onMounted(async () => {
   currentDate.value = new Date()
 
   // 监听窗口焦点变化事件，用于在获得焦点时刷新数据和应用尺寸
+  mountedAt = Date.now()
   const win = getCurrentWebviewWindow()
   unlistenFocus = await win.onFocusChanged(async ({ payload: focused }) => {
-    if (focused) {
-      // 确保窗口正确聚焦
-      await win.setFocus()
-      // 窗口获得焦点时，重新加载数据和应用尺寸设置
-      loadData()
-      // 同步最新主题（响应主窗口可能的设置变更）
-      await applyPopupTheme()
-      // 应用最新尺寸设置（响应主窗口可能的设置变更）
-      applyWindowSize()
-    }
+    await handleWindowFocusChange(win, focused)
   })
 
   // 监听设置变更广播（实时响应主窗口的设置修改）
-  unlistenSettings = onSettingsChange((key, value) => {
-    console.log(`[CalendarPopup] 收到设置变更广播: ${key} =`, value)
-    
-    // 处理主题变更
-    if (key === 'theme' && typeof value === 'string') {
-      applyPopupTheme(value as 'light' | 'dark' | 'auto')
-    }
-
-    // 处理窗口尺寸变更
-    if (key === 'popupWindowSize' && typeof value === 'string') {
-      // 同步更新 store 中的设置，避免后续 loadPopupSettings() 覆盖
-      popupSettings.settings.popupWindowSize = value as PopupWindowSize
-      // 应用窗口尺寸
-      applyWindowSize(value as PopupWindowSize)
-    }
-  })
+  unlistenSettings = onSettingsChange(handleSettingsBroadcast)
 })
 
 onUnmounted(() => {
+  isUnmounted = true
+  clearBlurHideTimer()
   // 移除事件监听
   window.removeEventListener('keydown', handleKeydown)
 
