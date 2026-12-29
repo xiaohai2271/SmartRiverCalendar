@@ -1,8 +1,9 @@
 {
   "name": "xiaohe-calendar",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
+  "packageManager": "pnpm@10.22.0",
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
@@ -13,7 +14,20 @@
     "test": "vitest",
     "test:run": "vitest run",
     "test:coverage": "vitest run --coverage",
-    "e2e": "npx playwright test --config e2e/playwright.config.ts"
+    "e2e": "npx playwright test --config e2e/playwright.config.ts",
+    "web:dev": "pnpm --filter smartriver-web dev",
+    "web:build": "pnpm --filter smartriver-web build",
+    "web:test": "pnpm --filter smartriver-web test",
+    "console:dev": "pnpm --filter smartriver-console dev",
+    "console:build": "pnpm --filter smartriver-console build",
+    "console:test": "pnpm --filter smartriver-console test",
+    "server:test": "pnpm --filter smartriver-appwrite-server test",
+    "verify:release": "node scripts/verify-release.mjs",
+    "verify:branch": "node scripts/verify-branch.mjs",
+    "appwrite:provision": "node apps/server/scripts/provision.mjs",
+    "appwrite:deploy": "node apps/server/scripts/deploy-functions.mjs",
+    "appwrite:smoke": "node apps/server/scripts/smoke-test.mjs",
+    "release:publish": "node apps/server/scripts/publish-release.mjs"
   },
   "dependencies": {
     "@fluentui/web-components": "^2.6.1",
