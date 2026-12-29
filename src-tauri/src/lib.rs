@@ -228,7 +228,7 @@ pub fn run() {
                                         let _ = popup.set_focus();
                                     }
                                     // 更新菜单项 checked 状态
-                                    let _ = show_popup.set_checked(app, !visible);
+                                    let _ = show_popup.set_checked(!visible);
                                 }
                             }
                         }

@@ -8,6 +8,8 @@ import crypto from 'node:crypto'
 
 const queues = new Map()
 const localHighWater = new Map()
+/** 记录当前实例对应 endpoint:project 是否支持 TablesDB 事务（不支持时直接降级，避免每次重试超时） */
+const txSupported = new Map()
 
 function runExclusive(key, fn) {
   const prev = queues.get(key) || Promise.resolve()
@@ -59,13 +61,14 @@ async function incrementCounterViaTransaction(db, rowId, nextVal) {
 
 export async function nextNumId(db, tableId, field = 'num_id') {
   const key = `counter_${tableId}`
-  const queueKey = `${db.endpoint || ''}:${db.projectId || ''}:${key}`
+  const scopeKey = `${db.endpoint || ''}:${db.projectId || ''}`
+  const queueKey = `${scopeKey}:${key}`
   return runExclusive(queueKey, async () => {
     for (let attempt = 0; attempt < 12; attempt++) {
       try {
         let row = await readCounterRow(db, key)
         if (!row) {
-          const start = 10000 + Math.floor(Math.random() * 90000)
+          const start = Math.max(10000 + Math.floor(Math.random() * 90000), localHighWater.get(key) || 0)
           try {
             await db.createRow('kv_store', { kv_key: key, kv_value: String(start), updated_at: Date.now() }, [], counterRowId(key))
           } catch (e) {
@@ -77,25 +80,27 @@ export async function nextNumId(db, tableId, field = 'num_id') {
         const candidate = current + 1
 
         if (row) {
-          try {
-            await incrementCounterViaTransaction(db, row.$id, candidate)
-          } catch (txErr) {
-            const msg = String(txErr?.message || '')
-            const status = txErr?.status || txErr?.code || 0
-            // 事务冲突（并发实例已推进计数器）→ 重试读取最新值
-            if (status === 409 || status === 400 || /conflict|transaction|locked/i.test(msg)) {
-              // 若环境不支持事务接口（404/501），降级为非事务更新；否则重试
-              if (status === 400 || status === 409 || /conflict/i.test(msg)) {
+          let persisted = false
+          if (txSupported.get(scopeKey) !== false) {
+            try {
+              await incrementCounterViaTransaction(db, row.$id, candidate)
+              txSupported.set(scopeKey, true)
+              persisted = true
+            } catch (txErr) {
+              const status = txErr?.status || txErr?.code || 0
+              // 仅明确的 404/501 标记永久不支持；其他错误本次直接降级为普通更新（不陷入重试死循环）
+              if (status === 404 || status === 501) txSupported.set(scopeKey, false)
+            }
+          }
+          if (!persisted) {
+            try {
+              await db.updateRow('kv_store', row.$id, { kv_value: String(candidate), updated_at: Date.now() })
+            } catch (updErr) {
+              if (updErr?.status === 409 || updErr?.code === 409) {
                 await new Promise((r) => setTimeout(r, 20 * (attempt + 1)))
                 continue
               }
-            }
-            // 不支持事务接口时的降级：非事务写入（仍有进程内互斥与高水位保护）
-            if (status === 404 || status === 501 || /not found|unsupported|unknown/i.test(msg)) {
-              await db.updateRow('kv_store', row.$id, { kv_value: String(candidate), updated_at: Date.now() })
-            } else {
-              await new Promise((r) => setTimeout(r, 20 * (attempt + 1)))
-              continue
+              throw updErr
             }
           }
         }
@@ -104,7 +109,7 @@ export async function nextNumId(db, tableId, field = 'num_id') {
         if (await isNumIdAvailable(db, tableId, field, candidate)) {
           return candidate
         }
-      } catch (e) {
+      } catch {
         await new Promise((r) => setTimeout(r, 30 * (attempt + 1)))
       }
     }
