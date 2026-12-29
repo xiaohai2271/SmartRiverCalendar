@@ -142,23 +142,19 @@ const lunarInfo = computed<LunarInfo>(() => {
 
 ## 维护说明
 
-### 添加节假日数据
+### 添加/更新节假日数据（服务端动态下发，无需升级客户端）
 
-编辑 `src/utils/holidayData.ts`：
+法定节假日与调休补班数据已改为「内置官方基线 + 服务端在线下发」双层结构：
 
-```typescript
-// 添加节假日
-export const HOLIDAYS: Record<string, string> = {
-  '2027-01-01': '元旦',
-  // ...
-}
-
-// 添加调休补班日
-export const MAKEUP_DAYS: Record<string, string> = {
-  '2027-01-25': '春节调休',
-  // ...
-}
-```
+1. **服务端数据源**：Appwrite `kv_store` 表中 `kv_key = official_holidays_cn` 的 JSON 记录（含 `version`、`holidays`、`makeupDays`）。
+   - 公开查询接口：`GET https://calendar-api.functions.app.menghuan.life/v1/official-holidays`（可选 `?year=YYYY` 过滤，免登录）。
+   - 管理写入接口：`POST /v1/official-holidays`，请求头带 `X-Holiday-Admin-Key`（对应服务端环境变量 `HOLIDAY_ADMIN_KEY` 或 `API_ADMIN_KEY`），Body 传 `{ version, holidays, makeupDays, source }`。
+2. **客户端同步链路**（`src/services/officialHolidays.ts`）：
+   - 启动时 `main.ts` 先 `restoreCachedOfficialHolidays()`（从 localStorage 恢复上次拉到的版本），再 `initHolidayCache()` 挂载应用；
+   - 后台自动调用 `fetchRemoteOfficialHolidays()` 拉取服务端最新版（6 小时节流），拉到新版本后写入 localStorage 并触发 `lunarHolidayCacheRevision` 响应式版本号自增，所有调用 `getLunarInfo()` 的 Vue `computed` 自动重算刷新；
+   - 跨窗口通过 `storage` 事件与 `BroadcastChannel` 机制同步；设置页「节假日调休列表」顶部提供「同步最新节假日」手动刷新按钮。
+3. **判定优先级**：用户自定义节假日（`source=custom`）> 服务端/本地官方合并缓存 > `tyme4ts` 内置兜底。注意补班日 `isWorkDay = true` 且 `isHoliday = false`（补班不是放假）。
+4. 离线或首次未联网兜底：内置基线位于 `src/utils/officialHolidaySeed.json`（当前覆盖 2024–2027 官方数据）。
 
 ### 扩展显示内容
 

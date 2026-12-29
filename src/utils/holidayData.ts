@@ -1,138 +1,38 @@
-// 法定节假日数据
+// 法定节假日数据（初始来自国务院官方核对的 2024–2027 基线，支持服务端热更新）
 // 格式: 'YYYY-MM-DD': '节日名称'
-// 可以从 https://www.gov.cn/ 获取每年的官方放假安排
+// 服务端数据源：GET https://calendar-api.functions.app.menghuan.life/v1/official-holidays
 
-export const HOLIDAYS: Record<string, string> = {
-  // ========== 2024年 ==========
-  '2024-01-01': '元旦',
-  '2024-02-10': '春节',
-  '2024-02-11': '春节',
-  '2024-02-12': '春节',
-  '2024-02-13': '春节',
-  '2024-02-14': '春节',
-  '2024-02-15': '春节',
-  '2024-02-16': '春节',
-  '2024-02-17': '春节',
-  '2024-04-04': '清明节',
-  '2024-04-05': '清明节',
-  '2024-04-06': '清明节',
-  '2024-05-01': '劳动节',
-  '2024-05-02': '劳动节',
-  '2024-05-03': '劳动节',
-  '2024-05-04': '劳动节',
-  '2024-05-05': '劳动节',
-  '2024-06-08': '端午节',
-  '2024-06-09': '端午节',
-  '2024-06-10': '端午节',
-  '2024-09-15': '中秋节',
-  '2024-09-16': '中秋节',
-  '2024-09-17': '中秋节',
-  '2024-10-01': '国庆节',
-  '2024-10-02': '国庆节',
-  '2024-10-03': '国庆节',
-  '2024-10-04': '国庆节',
-  '2024-10-05': '国庆节',
-  '2024-10-06': '国庆节',
-  '2024-10-07': '国庆节',
+import { ref } from 'vue'
+import officialSeed from './officialHolidaySeed.json'
 
-  // ========== 2025年 ==========
-  '2025-01-01': '元旦',
-  '2025-01-28': '春节',
-  '2025-01-29': '春节',
-  '2025-01-30': '春节',
-  '2025-01-31': '春节',
-  '2025-02-01': '春节',
-  '2025-02-02': '春节',
-  '2025-02-03': '春节',
-  '2025-02-04': '春节',
-  '2025-04-04': '清明节',
-  '2025-04-05': '清明节',
-  '2025-04-06': '清明节',
-  '2025-05-01': '劳动节',
-  '2025-05-02': '劳动节',
-  '2025-05-03': '劳动节',
-  '2025-05-04': '劳动节',
-  '2025-05-05': '劳动节',
-  '2025-05-31': '端午节',
-  '2025-06-01': '端午节',
-  '2025-06-02': '端午节',
-  '2025-09-06': '中秋节',
-  '2025-09-07': '中秋节',
-  '2025-09-08': '中秋节',
-  '2025-10-01': '国庆节',
-  '2025-10-02': '国庆节',
-  '2025-10-03': '国庆节',
-  '2025-10-04': '国庆节',
-  '2025-10-05': '国庆节',
-  '2025-10-06': '国庆节',
-  '2025-10-07': '国庆节',
-  '2025-10-08': '国庆节',
+/** 响应式数据版本号：服务端动态下发更新后自增，驱动引用它的 Vue 计算属性/组件自动重渲染 */
+export const holidayDataRevision = ref(0)
 
-  // ========== 2026年 ==========
-  '2026-01-01': '元旦',
-  '2026-01-17': '春节',
-  '2026-01-18': '春节',
-  '2026-01-19': '春节',
-  '2026-01-20': '春节',
-  '2026-01-21': '春节',
-  '2026-01-22': '春节',
-  '2026-01-23': '春节',
-  '2026-01-24': '春节',
-  '2026-01-25': '春节',
-  '2026-01-26': '春节',
-  '2026-04-04': '清明节',
-  '2026-04-05': '清明节',
-  '2026-04-06': '清明节',
-  '2026-05-01': '劳动节',
-  '2026-05-02': '劳动节',
-  '2026-05-03': '劳动节',
-  '2026-05-04': '劳动节',
-  '2026-05-05': '劳动节',
-  '2026-05-30': '端午节',
-  '2026-05-31': '端午节',
-  '2026-06-01': '端午节',
-  '2026-09-25': '中秋节',
-  '2026-09-26': '中秋节',
-  '2026-09-27': '中秋节',
-  '2026-10-01': '国庆节',
-  '2026-10-02': '国庆节',
-  '2026-10-03': '国庆节',
-  '2026-10-04': '国庆节',
-  '2026-10-05': '国庆节',
-  '2026-10-06': '国庆节',
-  '2026-10-07': '国庆节',
-  '2026-10-08': '国庆节',
-  '2026-10-09': '国庆节',
-  '2026-10-10': '国庆节',
+/** 当前生效的官方节假日与补休数据（内存中作为模块级真相源） */
+export const HOLIDAYS: Record<string, string> = {}
+export const MAKEUP_DAYS: Record<string, string> = {}
+
+export function getOfficialSeedData(): { version: number; holidays: Record<string, string>; makeupDays: Record<string, string> } {
+  return {
+    version: officialSeed.version,
+    holidays: { ...officialSeed.holidays },
+    makeupDays: { ...officialSeed.makeupDays },
+  }
 }
 
-// 补休日期（周末上班）
-// 格式: 'YYYY-MM-DD': '调休原因'
-export const MAKEUP_DAYS: Record<string, string> = {
-  // ========== 2024年 ==========
-  '2024-02-04': '春节调休', // 春节前周六
-  '2024-02-17': '春节调休', // 春节后补班
-  '2024-04-07': '清明调休', // 清明补班
-  '2024-05-11': '劳动调休', // 劳动补班
-  '2024-09-14': '中秋调休', // 中秋补班
-  '2024-09-29': '国庆调休', // 国庆补班
-
-  // ========== 2025年 ==========
-  '2025-01-26': '春节调休', // 春节前补班
-  '2025-02-08': '春节调休', // 春节后补班
-  '2025-04-07': '清明调休', // 清明补班
-  '2025-05-10': '劳动调休', // 劳动补班
-  '2025-09-28': '国庆调休', // 国庆补班
-
-  // ========== 2026年 ==========
-  '2026-01-25': '春节调休', // 春节前补班
-  '2026-02-07': '春节调休', // 春节后补班
-  '2026-04-06': '清明调休', // 清明补班
-  '2026-05-09': '劳动调休', // 劳动补班
-  '2026-09-28': '国庆调休', // 国庆补班
+/** 替换当前生效的官方节假日数据（服务端下发新版本时调用，清空旧官方表防残留过期日期） */
+export function replaceOfficialHolidayData(holidays: Record<string, string>, makeupDays: Record<string, string>): void {
+  for (const k of Object.keys(HOLIDAYS)) delete HOLIDAYS[k]
+  for (const k of Object.keys(MAKEUP_DAYS)) delete MAKEUP_DAYS[k]
+  Object.assign(HOLIDAYS, holidays)
+  Object.assign(MAKEUP_DAYS, makeupDays)
+  holidayDataRevision.value += 1
 }
 
-// 农历节日映射
+/** 初始化写入内置官方基线 */
+replaceOfficialHolidayData(officialSeed.holidays, officialSeed.makeupDays)
+
+// 农历节日映射（民俗节日，与法定节假日放假安排区分）
 export const LUNAR_FESTIVALS: Record<string, string> = {
   '正月初一': '春节',
   '正月十五': '元宵节',
@@ -155,21 +55,25 @@ export const LUNAR_FESTIVALS: Record<string, string> = {
 // 添加/更新节假日（供运行时调用）
 export function addHoliday(date: string, name: string): void {
   HOLIDAYS[date] = name
+  holidayDataRevision.value += 1
 }
 
 // 添加/更新补休日期（供运行时调用）
 export function addMakeupDay(date: string, name: string): void {
   MAKEUP_DAYS[date] = name
+  holidayDataRevision.value += 1
 }
 
 // 移除节假日（供运行时调用）
 export function removeHoliday(date: string): void {
   delete HOLIDAYS[date]
+  holidayDataRevision.value += 1
 }
 
 // 移除补休日期（供运行时调用）
 export function removeMakeupDay(date: string): void {
   delete MAKEUP_DAYS[date]
+  holidayDataRevision.value += 1
 }
 
 // 获取所有节假日数据（供设置页面使用）
@@ -202,4 +106,5 @@ export function importHolidayData(data: { holidays?: Record<string, string>; mak
       MAKEUP_DAYS[date] = name
     })
   }
+  holidayDataRevision.value += 1
 }

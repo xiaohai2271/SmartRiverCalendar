@@ -12,15 +12,27 @@
           </svg>
           <span>节假日调休列表</span>
         </h3>
-        <select
-          v-model="currentYear"
-          class="year-select fluent-select"
-          data-testid="year-select"
-          aria-label="选择年份"
-        >
-          <option v-for="year in availableYears" :key="year" :value="year">{{ year }}年</option>
-        </select>
+        <div class="header-actions">
+          <button
+            type="button"
+            class="fluent-button sync-holiday-btn"
+            data-testid="sync-official-holidays-btn"
+            :disabled="isSyncingOfficial"
+            @click="syncOfficialHolidays"
+          >
+            {{ isSyncingOfficial ? '正在同步…' : '同步最新节假日' }}
+          </button>
+          <select
+            v-model="currentYear"
+            class="year-select fluent-select"
+            data-testid="year-select"
+            aria-label="选择年份"
+          >
+            <option v-for="year in availableYears" :key="year" :value="year">{{ year }}年</option>
+          </select>
+        </div>
       </div>
+      <p v-if="holidaySyncMessage" class="holiday-sync-tip">{{ holidaySyncMessage }}</p>
 
       <div class="holiday-list">
         <table class="holiday-table">
@@ -116,7 +128,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import {
   getAvailableYears,
   filterHolidaysByYear,
@@ -127,8 +139,12 @@ import {
   type CustomHolidayData
 } from '../../utils/holidayStorage'
 import { refreshHolidayCache } from '../../utils/lunar'
+import { fetchRemoteOfficialHolidays, onOfficialHolidaysUpdated } from '../../services/officialHolidays'
+import { holidayDataRevision } from '../../utils/holidayData'
 
 // ==================== State ====================
+const isSyncingOfficial = ref(false)
+const holidaySyncMessage = ref('')
 const currentYear = ref<number>(new Date().getFullYear())
 const availableYears = ref<number[]>([])
 const holidays = ref<Record<string, MergedHolidayInfo>>({})
@@ -141,6 +157,8 @@ const newHoliday = ref({
 
 // ==================== Computed ====================
 const sortedHolidays = computed(() => {
+  // 订阅官方节假日版本号，服务端下发更新时自动重新加载列表
+  void holidayDataRevision.value
   const list = Object.entries(holidays.value).map(([date, info]) => {
     const isCustom = date in customHolidayData.value.holidays || date in customHolidayData.value.makeupDays
     return {
@@ -161,7 +179,40 @@ const canAdd = computed(() => {
 onMounted(async () => {
   await loadAvailableYears()
   await loadHolidays()
+  unsubscribeOfficialSync = onOfficialHolidaysUpdated(() => {
+    void (async () => {
+      await refreshHolidayCache()
+      await loadAvailableYears()
+      await loadHolidays()
+    })()
+  })
 })
+
+onUnmounted(() => {
+  if (unsubscribeOfficialSync) {
+    unsubscribeOfficialSync()
+    unsubscribeOfficialSync = null
+  }
+})
+
+let unsubscribeOfficialSync: (() => void) | null = null
+
+async function syncOfficialHolidays(): Promise<void> {
+  if (isSyncingOfficial.value) return
+  isSyncingOfficial.value = true
+  holidaySyncMessage.value = ''
+  try {
+    const ok = await fetchRemoteOfficialHolidays({ force: true, timeoutMs: 8000 })
+    await refreshHolidayCache()
+    await loadAvailableYears()
+    await loadHolidays()
+    holidaySyncMessage.value = ok
+      ? '已从服务端同步最新法定节假日安排（含后续新年度）。'
+      : '暂时无法连接服务端，当前显示本地已缓存的官方节假日数据。'
+  } finally {
+    isSyncingOfficial.value = false
+  }
+}
 
 // ==================== Watch ====================
 watch(currentYear, async () => {
@@ -253,6 +304,24 @@ async function removeHoliday(date: string, type: 'holiday' | 'makeup'): Promise<
 
 .section-icon {
   color: var(--accent-color);
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.sync-holiday-btn {
+  font-size: 12px;
+  padding: 5px 12px;
+  white-space: nowrap;
+}
+
+.holiday-sync-tip {
+  margin: -8px 0 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
 }
 
 /* 头部分类行 */

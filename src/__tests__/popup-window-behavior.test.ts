@@ -259,6 +259,17 @@ describe('CalendarPopupView 焦点自动隐藏、统一隐藏入口、设置广�
 
     expect(mockWin.setFocus).not.toHaveBeenCalled()
     expect(mockWin.setPosition).not.toHaveBeenCalled()
+    expect(mockWin.setSize).not.toHaveBeenCalled()
+  })
+
+  it('窗口挂载与获焦时不调用 setSize/setPosition（尺寸由 Rust 控制器在隐藏态一次设好，防布局跳动）', async () => {
+    mockWin.setSize.mockClear()
+    mockWin.setPosition.mockClear()
+    await mountPopupView()
+    focusListener!({ payload: true })
+    await flushPromises()
+    expect(mockWin.setSize).not.toHaveBeenCalled()
+    expect(mockWin.setPosition).not.toHaveBeenCalled()
   })
 
   it('失焦自动隐藏：打开 300ms 保护期内的初始 blur 被忽略', async () => {

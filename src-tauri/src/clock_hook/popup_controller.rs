@@ -139,13 +139,12 @@ fn get_popup_hwnd(window: &tauri::WebviewWindow) -> Option<isize> {
     })
 }
 
-/// 在窗口目标显示器位置展示并聚焦（只执行一次 SetWindowPos 设置位置尺寸，避免重复 set_size/set_position 闪烁）
+/// 在窗口目标显示器位置展示并聚焦（在隐藏状态下用一次 Win32 SetWindowPos 设好外框物理位置与尺寸，再 show）
 fn show_popup_at(window: &tauri::WebviewWindow, hwnd_raw: isize, x: i32, y: i32, pw: i32, ph: i32) {
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, pw, ph, SWP_NOACTIVATE);
     }
-    let _ = window.set_always_on_top(true);
     let _ = window.show();
     let _ = window.set_focus();
 }

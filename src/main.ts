@@ -3,7 +3,13 @@ import { createPinia } from 'pinia'
 import router from './router'
 import App from './App.vue'
 import './style.css'
-import { initHolidayCache } from './utils/lunar'
+import { initHolidayCache, refreshHolidayCache } from './utils/lunar'
+import {
+  restoreCachedOfficialHolidays,
+  fetchRemoteOfficialHolidays,
+  bindOfficialHolidayStorageSync,
+  onOfficialHolidaysUpdated,
+} from './services/officialHolidays'
 import { isTauri } from './utils/tauri'
 import { initPlatform } from './platform/provider'
 
@@ -71,10 +77,18 @@ async function initializeApp() {
     console.error('[Vue] Info:', info)
   }
 
-  // 3. 初始化节假日缓存后再挂载应用
+  // 3. 初始化节假日缓存后再挂载应用（先秒读内置/本地缓存，后台再从服务端拉取最新年度数据）
   console.log('[main.ts] 3. 初始化节假日缓存...')
   try {
+    restoreCachedOfficialHolidays()
+    bindOfficialHolidayStorageSync()
     await initHolidayCache()
+    // 订阅跨窗口/服务端同步事件刷新合并缓存
+    onOfficialHolidaysUpdated(() => { void refreshHolidayCache() })
+    // 后台拉取服务端最新法定节假日（不阻塞挂载，拉到后自动刷新界面）
+    void fetchRemoteOfficialHolidays({ timeoutMs: 6000 }).then((ok) => {
+      if (ok) console.log('[main.ts] 已从服务端同步最新官方节假日数据')
+    })
     console.log('[main.ts] 3. 节假日缓存初始化完成')
   } catch (e) {
     console.error('[main.ts] 3. 节假日缓存初始化失败（非致命）:', e)

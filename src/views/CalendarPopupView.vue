@@ -17,9 +17,9 @@ import { useSettingsStore } from '@/stores/settings'
 import { usePlatform } from '@/platform/provider'
 import { emit as tauriEmit, listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
-import { setPopupWindowSize, hideCalendarPopup, syncPopupWindowRectFromWindow } from '@/composables/useCalendarPopup'
+import { setPopupWindowSize, hideCalendarPopup } from '@/composables/useCalendarPopup'
 import { onSettingsChange } from '@/utils/broadcast'
-import type { PopupNavigationPayload, CalendarEvent, PopupWindowSize, PopupSettings } from '@/types'
+import { POPUP_WINDOW_SIZES, type PopupNavigationPayload, type CalendarEvent, type PopupWindowSize, type PopupSettings } from '@/types'
 
 // 子组件
 import PopupDateInfo from '@/components/popup/PopupDateInfo.vue'
@@ -113,9 +113,9 @@ function formatDateToString(date: Date): string {
 // ==================== 尺寸响应 ====================
 
 /**
- * 应用窗口尺寸设置
- * 设置 data-size 属性触发 CSS 变量切换
- * 调用 Tauri API 调整实际窗口大小
+ * 应用窗口尺寸设置（仅在设置中的尺寸档位真正变化时调用）
+ * 设置 data-size 属性触发 CSS 变量切换，并同步更新实际窗口大小
+ * 注意：窗口显示位置与尺寸由 Rust popup_controller 在隐藏状态下一次性设好，本视图不再在获焦/显示时二次 setSize
  * @param size 可选的尺寸值，如果不提供则从设置中读取
  */
 async function applyWindowSize(size?: PopupWindowSize): Promise<void> {
@@ -123,9 +123,7 @@ async function applyWindowSize(size?: PopupWindowSize): Promise<void> {
   currentSize.value = targetSize
 
   try {
-    // 只在尺寸确实变化时调整，且不因普通聚焦/应用尺寸把窗口重定位到右下角
     await setPopupWindowSize(targetSize, { onlyIfChanged: true, reposition: false })
-    console.log(`[CalendarPopup] 已应用窗口尺寸: ${targetSize}`)
   } catch (error) {
     console.error('[CalendarPopup] 应用窗口尺寸失败:', error)
   }
@@ -439,16 +437,13 @@ function clearBlurHideTimer() {
 /**
  * 处理窗口焦点变化（抽为可测试函数逻辑）
  */
-async function handleWindowFocusChange(win: ReturnType<typeof getCurrentWebviewWindow>, focused: boolean) {
+async function handleWindowFocusChange(_win: ReturnType<typeof getCurrentWebviewWindow>, focused: boolean) {
   if (focused) {
     clearBlurHideTimer()
     if (isUnmounted) return
-    // 重新加载数据（不重复调用 setFocus，避免焦点死循环）
-    loadData()
-    await applyPopupTheme()
-    applyWindowSize()
-    // 窗口尺寸/位置若因外部调整变化，同步区域矩形
-    await syncPopupWindowRectFromWindow(win)
+    // 聚焦时只轻量刷新数据与主题，不再调用 applyWindowSize 改窗口尺寸（避免点时钟唤醒后尺寸/位置跳动）
+    void loadPopupEvents()
+    void applyPopupTheme()
     return
   }
 
@@ -506,16 +501,15 @@ onMounted(async () => {
   // 应用初始主题
   await applyPopupTheme()
 
-  // 应用初始窗口尺寸
-  await applyWindowSize()
+  // 同步窗口尺寸设置到 data-size 并同步逻辑尺寸到 Rust 控制器（窗口当前隐藏，不主动 setSize 挪动）
+  currentSize.value = popupSettings.settings.popupWindowSize || 'medium'
+  const dims = POPUP_WINDOW_SIZES[currentSize.value] || POPUP_WINDOW_SIZES.medium
+  try { await invoke('sync_popup_logical_size', { width: dims.width, height: dims.height }) } catch { /* ignore */ }
 
   // 添加键盘事件监听
   window.addEventListener('keydown', handleKeydown)
 
-  // 每次显示时重置为当前月（确保信息时效性）
-  currentDate.value = new Date()
-
-  // 监听窗口焦点变化事件，用于在获得焦点时刷新数据和应用尺寸
+  // 监听窗口焦点变化事件，用于在获得焦点时刷新数据
   mountedAt = Date.now()
   const win = getCurrentWebviewWindow()
   unlistenFocus = await win.onFocusChanged(async ({ payload: focused }) => {
@@ -525,13 +519,12 @@ onMounted(async () => {
   // 监听设置变更广播（实时响应主窗口的设置修改）
   unlistenSettings = onSettingsChange(handleSettingsBroadcast)
 
-  // 监听 Rust 时钟控制器直接唤起小面板的事件：记录手动切换保护期并重置到当前月
+  // 监听 Rust 时钟控制器直接唤起小面板的事件：记录手动切换保护期并轻量刷新事件，不重置月份避免跳动
   try {
     unlistenPopupShown = await listen('popup-shown', () => {
       lastManualToggleAt = Date.now()
       clearBlurHideTimer()
-      currentDate.value = new Date()
-      void loadData()
+      void loadPopupEvents()
     })
   } catch {
     // 非 Tauri 环境忽略

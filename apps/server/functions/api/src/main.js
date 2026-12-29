@@ -11,6 +11,7 @@ import { ApiError, ERR, fail, corsPreflight, buildCorsHeaders, isAllowedOrigin }
 import { handleAuthRoute } from './routes/auth.mjs'
 import { handleBusinessRoute } from './routes/business.mjs'
 import { handleUpdaterRoute } from './routes/updater.mjs'
+import { handleOfficialHolidayRoute } from './routes/holidays.mjs'
 import { runScheduledTasks } from './scheduler.mjs'
 
 export default async function main({ req, res, log, error }) {
@@ -85,7 +86,7 @@ export default async function main({ req, res, log, error }) {
   // 规范化前缀 → 内部路由（以业务首段 /auth、/user、/calendars 等为基准截取）
   const prefixes = ['/v1/auth', '/api/v1/auth', '/api/auth']
   void prefixes
-  const KNOWN_ROOTS = ['/auth/', '/user/', '/calendars', '/events', '/todos', '/trash', '/holidays', '/settings', '/reminders/', '/batch/', '/accounts', '/sync/', '/updater/', '/download/', '/health', '/actuator/health']
+  const KNOWN_ROOTS = ['/auth/', '/user/', '/calendars', '/events', '/todos', '/trash', '/official-holidays', '/holidays', '/settings', '/reminders/', '/batch/', '/accounts', '/sync/', '/updater/', '/download/', '/health', '/actuator/health']
   let route = rawPath
   for (const root of KNOWN_ROOTS) {
     const idx = rawPath.indexOf(root)
@@ -122,7 +123,8 @@ export default async function main({ req, res, log, error }) {
   }
 
   try {
-    let result = await handleUpdaterRoute(ctx, route, req.method)
+    let result = await handleOfficialHolidayRoute(ctx, route, req.method)
+    if (!result) result = await handleUpdaterRoute(ctx, route, req.method)
     if (!result) result = await handleAuthRoute(ctx, route, req.method)
     if (!result) result = await handleBusinessRoute(ctx, route, req.method)
 

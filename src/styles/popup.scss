@@ -1136,3 +1136,17 @@
 .popup-container[data-size="large"] .lunar-text {
   font-size: var(--lunar-text-font-size);
 }
+
+
+/* ==================== 小面板唤醒防跳动覆盖 ==================== */
+/* 禁止日历格子与导航条在窗口刚显示/尺寸应用时做高度、内边距或位置过渡，消除唤醒瞬间布局抖动 */
+.popup-container,
+.popup-container .day-cell,
+.popup-container .popup-section,
+.popup-container .weekday-header,
+.popup-container .month-nav,
+.popup-container .day-number,
+.popup-container .lunar-text,
+.popup-container .lunar-badge {
+  transition-property: background-color, color, border-color, box-shadow, transform !important;
+}

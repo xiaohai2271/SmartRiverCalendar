@@ -31,7 +31,7 @@
         "height": 480,
         "decorations": false,
         "transparent": false,
-        "resizable": true,
+        "resizable": false,
         "skipTaskbar": true,
         "alwaysOnTop": true,
         "visible": false,

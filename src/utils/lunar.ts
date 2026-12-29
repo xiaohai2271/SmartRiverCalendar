@@ -1,5 +1,7 @@
 import { SolarDay, SolarTerm } from 'tyme4ts'
+import { ref } from 'vue'
 import { getAllMergedHolidays, type MergedHolidayInfo } from './holidayStorage'
+import { HOLIDAYS, MAKEUP_DAYS } from './holidayData'
 
 export interface LunarInfo {
   lunarDate: string // 农历日期
@@ -14,6 +16,9 @@ export interface LunarInfo {
   workDayName?: string // 补休名称
 }
 
+/** 响应式缓存版本号：供 Vue 组件在 computed 中订阅，缓存刷新时自动重算 */
+export const lunarHolidayCacheRevision = ref(0)
+
 // 节假日数据缓存
 let holidayCache: Record<string, MergedHolidayInfo> | null = null
 
@@ -22,14 +27,14 @@ let holidayCache: Record<string, MergedHolidayInfo> | null = null
  * 从数据库或 localStorage 加载节假日数据到内存缓存
  */
 export async function initHolidayCache(): Promise<void> {
-  holidayCache = await getAllMergedHolidays()
+  applyHolidayCacheSync(await getAllMergedHolidays())
 }
 
 /**
- * 刷新节假日缓存（当用户修改节假日时调用）
+ * 刷新节假日缓存（当用户修改节假日或服务端下发新数据时调用）
  */
 export async function refreshHolidayCache(): Promise<void> {
-  holidayCache = await getAllMergedHolidays()
+  applyHolidayCacheSync(await getAllMergedHolidays())
 }
 
 /**
@@ -37,13 +42,22 @@ export async function refreshHolidayCache(): Promise<void> {
  * 如果缓存不存在，返回空对象（同步调用时的降级处理）
  */
 function getHolidayCache(): Record<string, MergedHolidayInfo> {
+  // 在 Vue computed 内调用时自动收集 lunarHolidayCacheRevision 依赖：服务端节假日更新后界面自动重渲染
+  void lunarHolidayCacheRevision.value
   if (!holidayCache) {
-    // 缓存未初始化，尝试同步初始化（使用静态数据）
-    // 注意：这只是降级处理，应用启动时应该调用 initHolidayCache
-    console.warn('Holiday cache not initialized, call initHolidayCache() at app startup')
-    return {}
+    // 同步兜底官方表（保证应用首次启动缓存未就绪时也能立即显示正确的节假日，包括补班日）
+    const fallback: Record<string, MergedHolidayInfo> = {}
+    for (const [d, name] of Object.entries(HOLIDAYS)) fallback[d] = { name, type: 'holiday' }
+    for (const [d, name] of Object.entries(MAKEUP_DAYS)) fallback[d] = { name, type: 'makeup' }
+    return fallback
   }
   return holidayCache
+}
+
+/** 同步节假日缓存（支持传入已拉好的合并数据，或异步重新读取） */
+export function applyHolidayCacheSync(map: Record<string, MergedHolidayInfo>): void {
+  holidayCache = map
+  lunarHolidayCacheRevision.value += 1
 }
 
 function formatDate(date: Date): string {
@@ -135,20 +149,42 @@ export function getLunarInfo(date: Date): LunarInfo {
   const month = date.getMonth() + 1
   const dateStr = formatDate(date)
   const monthTerms = getMonthSolarTerms(year, month)
+  let workDayNameText: string | undefined
   const solarTermName = monthTerms.get(dateStr)
 
-  // 获取法定节假日（优先使用 tyme4ts 内置数据，如果没有则检查自定义节假日）
-  const legalHoliday = solarDay.getLegalHoliday()
-  let holidayName = legalHoliday ? legalHoliday.getName() : undefined
-  let isWorkDay = legalHoliday ? legalHoliday.isWork() : false
+  // 节假日数据源优先级：服务端/官方合并缓存（含用户自定义覆盖与最新官方调休） > tyme4ts 内置兜底
+  // 注：补班日 isWorkDay=true 但 isHoliday 必须为 false（补班不是放假）
+  const mergedHolidays = getHolidayCache()
+  const cachedHoliday = mergedHolidays[dateStr]
 
-  // 如果没有内置节假日，检查自定义节假日（使用缓存）
-  if (!holidayName) {
-    const customHolidays = getHolidayCache()
-    const customHoliday = customHolidays[dateStr]
-    if (customHoliday) {
-      holidayName = customHoliday.name
-      isWorkDay = customHoliday.type === 'makeup'
+  let holidayName: string | undefined
+  let isWorkDay = false
+
+  if (cachedHoliday) {
+    if (cachedHoliday.type === 'makeup') {
+      isWorkDay = true
+      holidayName = undefined
+      workDayNameText = cachedHoliday.name
+    } else {
+      holidayName = cachedHoliday.name
+    }
+  } else {
+    // 缓存尚未加载到某日期（如新同步的年份未建索引）时的官方表同步兜底
+    if (HOLIDAYS[dateStr]) {
+      holidayName = HOLIDAYS[dateStr]
+    } else if (MAKEUP_DAYS[dateStr]) {
+      isWorkDay = true
+      workDayNameText = MAKEUP_DAYS[dateStr]
+    } else {
+      const legalHoliday = solarDay.getLegalHoliday()
+      if (legalHoliday) {
+        if (legalHoliday.isWork()) {
+          isWorkDay = true
+          workDayNameText = legalHoliday.getName()
+        } else {
+          holidayName = legalHoliday.getName()
+        }
+      }
     }
   }
 
@@ -161,10 +197,10 @@ export function getLunarInfo(date: Date): LunarInfo {
     lunarFestival: lunarFestivalName,
     solarTerm: solarTermName,
     isWeekend,
-    isHoliday: !!holidayName,
-    holidayName,
+    isHoliday: !!holidayName && !isWorkDay,
+    holidayName: isWorkDay ? undefined : holidayName,
     isWorkDay,
-    workDayName: isWorkDay ? holidayName : undefined,
+    workDayName: isWorkDay ? (workDayNameText || '调休补班') : undefined,
   }
 }
 
@@ -184,8 +220,8 @@ export function getMonthLunarInfo(year: number, month: number): Map<string, Luna
 // 判断是否为工作日
 export function isWorkDay(date: Date): boolean {
   const lunarInfo = getLunarInfo(date)
-  if (lunarInfo.isHoliday) return false
   if (lunarInfo.isWorkDay) return true
+  if (lunarInfo.isHoliday) return false
   return !lunarInfo.isWeekend
 }
 

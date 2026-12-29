@@ -1,4 +1,4 @@
-﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::Mutex;
 use tauri::{Emitter, Listener, Manager};
@@ -120,6 +120,29 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             {
                 if let Some(popup_win) = app.get_webview_window("calendar-popup") {
+                    let _ = popup_win.set_resizable(false);
+                    // 启动时从数据库读取持久化的小面板尺寸档位同步给 Rust 控制器，保证首次点时钟定位尺寸与前端一致
+                    let preset = app
+                        .state::<DatabaseConnection>()
+                        .get_connection()
+                        .query_row(
+                            "SELECT value FROM app_settings WHERE key = 'popup.popupWindowSize' LIMIT 1",
+                            [],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .ok()
+                        .and_then(|raw| {
+                            let trimmed = raw.trim_matches('"').to_string();
+                            match trimmed.as_str() {
+                                "small" => Some((280, 400)),
+                                "large" => Some((400, 560)),
+                                "medium" => Some((340, 480)),
+                                _ => None,
+                            }
+                        });
+                    if let Some((w, h)) = preset {
+                        crate::clock_hook::popup_controller::set_logical_size(w, h);
+                    }
                     if let Ok(h) = popup_win.hwnd() {
                         crate::clock_hook::popup_controller::cache_popup_hwnd(h.0 as isize);
                     }

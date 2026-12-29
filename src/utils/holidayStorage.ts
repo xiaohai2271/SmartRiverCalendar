@@ -36,7 +36,12 @@ const STORAGE_KEY = 'user-holidays'
  * @returns 用户自定义节假日数据，如果不存在或解析失败则返回空对象
  */
 export async function loadCustomHolidays(): Promise<CustomHolidayData> {
-  const dbAvailable = settingsService.isDatabaseAvailable()
+  let dbAvailable = false
+  try {
+    dbAvailable = settingsService.isDatabaseAvailable()
+  } catch {
+    dbAvailable = false // Provider 未初始化完成时降级 localStorage
+  }
   
   if (dbAvailable) {
     try {
@@ -241,20 +246,14 @@ export async function filterHolidaysByYear(year: number): Promise<Record<string,
 export async function getAvailableYears(): Promise<number[]> {
   const years = new Set<number>()
 
-  // 从静态节假日数据提取年份（系统预置）
+  // 当前生效的官方节假日（含服务端动态下发的未来新年度）
   Object.keys(HOLIDAYS).forEach(date => {
     const year = parseInt(date.split('-')[0], 10)
-    if (!isNaN(year)) {
-      years.add(year)
-    }
+    if (!isNaN(year)) years.add(year)
   })
-
-  // 从静态补休数据提取年份（系统预置）
   Object.keys(MAKEUP_DAYS).forEach(date => {
     const year = parseInt(date.split('-')[0], 10)
-    if (!isNaN(year)) {
-      years.add(year)
-    }
+    if (!isNaN(year)) years.add(year)
   })
 
   // 从自定义数据提取年份
