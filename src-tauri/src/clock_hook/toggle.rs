@@ -1,7 +1,7 @@
 // 统一事件发射模块
-// 时钟点击和托盘图标点击都通过此模块发射 Tauri 事件
+// 托盘图标点击与托盘菜单精简日历切换事件（时钟区域点击由 popup_controller 直接处理，不再走此前端事件链路）
 
-use super::region_updater::{ClockRegion, MonitorType};
+use super::clock_finder::ClockTarget;
 use serde::Serialize;
 use tauri::Emitter;
 use windows::Win32::Foundation::RECT;
@@ -9,24 +9,22 @@ use windows::Win32::Foundation::RECT;
 /// 窗口切换请求来源
 #[derive(Debug, Clone, Serialize)]
 pub enum ToggleSource {
-    /// 系统时钟区域点击
+    /// 系统时钟区域点击（保留枚举兼容历史事件消费方）
     ClockArea,
     /// 托盘图标点击
     TrayIcon,
 }
 
-/// 窗口切换请求事件
+/// 窗口切换请求事件（camelCase 序列化，与前端字段命名保持一致）
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WindowToggleRequest {
-    /// 触发来源
     pub source: ToggleSource,
-    /// 屏幕类型（仅时钟点击时有值）
-    pub monitor_type: Option<MonitorType>,
-    /// 时钟区域矩形（仅时钟点击时有值）
+    pub monitor_type: Option<String>,
     pub clock_rect: Option<RectInfo>,
 }
 
-/// 矩形区域信息（用于前端序列化）
+/// 矩形区域信息（物理像素）
 #[derive(Debug, Clone, Serialize)]
 pub struct RectInfo {
     pub left: i32,
@@ -46,12 +44,12 @@ impl From<RECT> for RectInfo {
     }
 }
 
-/// 发射时钟点击事件
-pub fn emit_clock_click(app: &tauri::AppHandle, region: &ClockRegion) {
+/// 发射时钟点击事件（仅作外部诊断/兼容用途；正常显隐由 Rust popup_controller 直接执行，前端禁止据此再切换）
+pub fn emit_clock_click(app: &tauri::AppHandle, target: &ClockTarget) {
     let request = WindowToggleRequest {
         source: ToggleSource::ClockArea,
-        monitor_type: Some(region.monitor_type),
-        clock_rect: Some(RectInfo::from(region.rect)),
+        monitor_type: None,
+        clock_rect: Some(RectInfo::from(target.rect)),
     };
     if let Err(e) = app.emit("window-toggle-request", &request) {
         log::error!("[ClockHook] 发射事件失败: {}", e);
@@ -71,23 +69,18 @@ pub fn emit_tray_click(app: &tauri::AppHandle) {
 }
 
 /// 精简日历弹出窗口切换请求事件
-/// 由右键菜单中的「显示/隐藏精简日历」菜单项触发
 #[derive(Debug, Clone, Serialize)]
 pub struct PopupToggleRequest {
-    /// 来源标识
     pub source: PopupToggleSource,
 }
 
 /// 精简日历切换来源
 #[derive(Debug, Clone, Serialize)]
 pub enum PopupToggleSource {
-    /// 托盘右键菜单
     TrayMenu,
 }
 
-/// 发射精简日历弹出窗口切换事件
-/// 由托盘右键菜单的「显示/隐藏精简日历」菜单项触发
-/// 前端收到此事件后调用 toggleCalendarPopup() 切换精简窗口显隐
+/// 发射精简日历弹出窗口切换事件（托盘右键菜单「日历面板」触发）
 pub fn emit_popup_toggle(app: &tauri::AppHandle) {
     let request = PopupToggleRequest {
         source: PopupToggleSource::TrayMenu,

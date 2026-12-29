@@ -1,7 +1,7 @@
 use log::{info, error, warn};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use base64::Engine;
 
 use crate::caldav;
@@ -87,36 +87,6 @@ pub struct CalendarInfo {
     pub enabled: bool,
     /// 是否为只读日历
     pub read_only: bool,
-}
-
-/// 同步结果
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncResult {
-    /// 账号 ID
-    pub account_id: String,
-    /// 是否成功
-    pub success: bool,
-    /// 同步的事件数量
-    pub events_synced: u32,
-    /// 错误信息（如果有）
-    pub error: Option<String>,
-    /// 同步时间（Unix 时间戳）
-    pub synced_at: i64,
-}
-
-/// 同步状态
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncStatus {
-    /// 账号 ID
-    pub account_id: String,
-    /// 是否正在同步
-    pub syncing: bool,
-    /// 最后同步时间
-    pub last_sync: Option<i64>,
-    /// 下次同步时间
-    pub next_sync: Option<i64>,
-    /// 同步间隔（分钟）
-    pub sync_interval: u32,
 }
 
 /// CalDAV/Exchange 连接结果，包含账号信息和日历列表
@@ -342,25 +312,6 @@ pub async fn connect_caldav(
     })
 }
 
-/// 获取所有账号
-#[tauri::command]
-pub async fn get_all_accounts() -> Result<Vec<AccountInfo>, String> {
-    // TODO: 从数据库读取账号列表
-    // 目前返回空列表，等待数据库模块实现
-    Ok(Vec::new())
-}
-
-/// 删除账号
-#[tauri::command]
-pub async fn delete_account(account_id: String) -> Result<(), String> {
-    // TODO: 从数据库删除账号
-    // 目前仅验证账号 ID 格式
-    if account_id.is_empty() {
-        return Err("账号 ID 不能为空".to_string());
-    }
-    Ok(())
-}
-
 /// 获取外部日历列表
 #[tauri::command]
 pub async fn get_external_calendars(
@@ -444,63 +395,6 @@ pub async fn get_external_calendars(
     Ok(calendars)
 }
 
-/// 手动触发同步
-#[tauri::command]
-pub async fn sync_now(account_id: Option<String>) -> Result<SyncResult, String> {
-    let id = account_id.unwrap_or_else(|| "all".to_string());
-
-    // TODO: 调用同步模块执行同步
-    // 目前返回模拟结果
-    Ok(SyncResult {
-        account_id: id,
-        success: true,
-        events_synced: 0,
-        error: None,
-        synced_at: chrono::Utc::now().timestamp(),
-    })
-}
-
-/// 同步所有账号
-#[tauri::command]
-pub async fn sync_all() -> Result<Vec<SyncResult>, String> {
-    // TODO: 调用同步模块同步所有账号
-    // 目前返回空列表
-    Ok(Vec::new())
-}
-
-/// 获取同步状态
-#[tauri::command]
-pub async fn get_sync_status(account_id: String) -> Result<SyncStatus, String> {
-    if account_id.is_empty() {
-        return Err("账号 ID 不能为空".to_string());
-    }
-
-    // TODO: 从数据库获取同步状态
-    // 目前返回默认状态
-    Ok(SyncStatus {
-        account_id,
-        syncing: false,
-        last_sync: None,
-        next_sync: None,
-        sync_interval: 30,
-    })
-}
-
-/// 设置同步间隔
-#[tauri::command]
-pub async fn set_sync_interval(minutes: u32) -> Result<(), String> {
-    if minutes < 5 {
-        return Err("同步间隔不能小于 5 分钟".to_string());
-    }
-
-    if minutes > 1440 {
-        return Err("同步间隔不能大于 24 小时".to_string());
-    }
-
-    // TODO: 保存同步间隔到数据库
-    Ok(())
-}
-
 /// 外部日历创建事件
 #[tauri::command]
 pub async fn create_external_event(
@@ -571,12 +465,39 @@ pub async fn create_external_event(
             })
         }
         "exchange" => {
-            // Exchange 创建事件 - TODO: 实现
-            error!("[create_external_event] Exchange 暂不支持创建事件");
-            Err("Exchange 暂不支持创建事件".to_string())
+            let client = ews::EwsClient::from_server_or_email(&server_url, &username, &password).await?;
+            let folder_id = resolve_exchange_folder_id(Some(&calendar_url));
+
+            let event_info = ews::EventInfo {
+                id: event.id.clone(),
+                title: event.title,
+                description: event.description,
+                start_time: event.start_time / 1000, // 毫秒转秒
+                end_time: event.end_time / 1000,
+                all_day: event.all_day,
+                location: event.location,
+            };
+
+            let item_id = client.create_event(&folder_id, &event_info).await?;
+            info!("[create_external_event] Exchange 事件创建成功: {}", item_id);
+
+            Ok(ExternalEventResult {
+                success: true,
+                external_id: item_id,
+                error: None,
+            })
         }
         _ => Err(format!("不支持的账号类型: {}", account_type))
     }
+}
+
+/// 解析 Exchange 日历 FolderId：优先显式传入的 calendar_url（非空时），否则使用默认日历 distinguished ID "calendar"
+fn resolve_exchange_folder_id(calendar_url: Option<&str>) -> String {
+    calendar_url
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "null")
+        .unwrap_or("calendar")
+        .to_string()
 }
 
 /// 获取外部日历事件
@@ -707,8 +628,22 @@ pub async fn update_external_event(
             })
         }
         "exchange" => {
-            error!("[update_external_event] Exchange 暂不支持更新事件");
-            Err("Exchange 暂不支持更新事件".to_string())
+            let client = ews::EwsClient::from_server_or_email(&server_url, &username, &password).await?;
+            let event_info = ews::EventInfo {
+                id: event.id.clone(),
+                title: event.title,
+                description: event.description,
+                start_time: event.start_time / 1000,
+                end_time: event.end_time / 1000,
+                all_day: event.all_day,
+                location: event.location,
+            };
+            client.update_event(&event.id, &event_info).await?;
+            Ok(ExternalEventResult {
+                success: true,
+                external_id: event.id,
+                error: None,
+            })
         }
         _ => Err(format!("不支持的账号类型: {}", account_type))
     }
@@ -764,8 +699,13 @@ pub async fn delete_external_event(
             })
         }
         "exchange" => {
-            error!("[delete_external_event] Exchange 暂不支持删除事件");
-            Err("Exchange 暂不支持删除事件".to_string())
+            let client = ews::EwsClient::from_server_or_email(&server_url, &username, &password).await?;
+            client.delete_event(&event_id).await?;
+            Ok(ExternalEventResult {
+                success: true,
+                external_id: event_id,
+                error: None,
+            })
         }
         _ => Err(format!("不支持的账号类型: {}", account_type))
     }
@@ -1159,6 +1099,17 @@ pub async fn create_event_with_sync(
 
     let (cal_type, account_info) = calendar_info;
 
+    // 查询日历远端 external_id（Exchange FolderId 或默认日历 ID）
+    let calendar_remote_id = {
+        let db_conn = db.lock().map_err(|e| format!("数据库锁获取失败: {}", e))?;
+        let conn = db_conn.get_connection();
+        conn.query_row(
+            "SELECT external_id FROM calendars WHERE id = ?1",
+            rusqlite::params![calendar_id],
+            |row| row.get::<_, Option<String>>(0),
+        ).ok().flatten()
+    };
+
     // 步骤2：exchange/caldav → 调外部 API（无锁）
     let mut resolved_external_id = external_id.clone();
     if let Some((account, acc_type)) = &account_info {
@@ -1211,7 +1162,24 @@ pub async fn create_event_with_sync(
                 resolved_external_id = Some(event_url);
             }
             "exchange" => {
-                return Err("Exchange 暂不支持创建事件".to_string());
+                let client = ews::EwsClient::from_server_or_email(
+                    &account.server_url,
+                    &account.username,
+                    &password,
+                ).await?;
+                let folder_id = resolve_exchange_folder_id(calendar_remote_id.as_deref());
+                let event_info = ews::EventInfo {
+                    id: String::new(),
+                    title: title.clone(),
+                    description: description.clone(),
+                    start_time: start_time / 1000, // 毫秒转秒
+                    end_time: end_time / 1000,
+                    all_day,
+                    location: location.clone(),
+                };
+                let item_id = client.create_event(&folder_id, &event_info).await?;
+                info!("[create_event_with_sync] Exchange 事件创建成功: {}", item_id);
+                resolved_external_id = Some(item_id);
             }
             _ => return Err(format!("不支持的账号类型: {}", acc_type)),
         }
@@ -1344,7 +1312,26 @@ pub async fn update_event_with_sync(
                 resolved_external_id = Some(ext_id.to_string());
             }
             "exchange" => {
-                return Err("Exchange 暂不支持更新事件".to_string());
+                let ext_id = existing_external_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Exchange 事件缺少远端 external_id，无法更新".to_string())?;
+                let client = ews::EwsClient::from_server_or_email(
+                    &account.server_url,
+                    &account.username,
+                    &password,
+                ).await?;
+                let event_info = ews::EventInfo {
+                    id: ext_id.to_string(),
+                    title: title.clone(),
+                    description: description.clone(),
+                    start_time: start_time / 1000,
+                    end_time: end_time / 1000,
+                    all_day,
+                    location: location.clone(),
+                };
+                client.update_event(ext_id, &event_info).await?;
+                resolved_external_id = Some(ext_id.to_string());
             }
             _ => return Err(format!("不支持的账号类型: {}", cal_type)),
         }
@@ -1453,7 +1440,16 @@ pub async fn delete_event_with_sync(
                 client.delete_event(ext_id).await?;
             }
             "exchange" => {
-                return Err("Exchange 暂不支持删除事件".to_string());
+                if let Some(ext_id) = existing_external_id.as_deref().filter(|s| !s.is_empty()) {
+                    let client = ews::EwsClient::from_server_or_email(
+                        &account.server_url,
+                        &account.username,
+                        &password,
+                    ).await?;
+                    client.delete_event(ext_id).await?;
+                } else {
+                    warn!("[delete_event_with_sync] Exchange 事件缺少 external_id，仅删除本地记录");
+                }
             }
             _ => return Err(format!("不支持的账号类型: {}", cal_type)),
         }
@@ -2191,142 +2187,30 @@ pub async fn auth_register(
     serde_json::to_value(&response).map_err(|e| format!("序列化失败: {}", e))
 }
 
-/// GitHub OAuth 登录
+/// 桌面端 Appwrite 原生 OAuth 登录（GitHub）
 ///
-/// 前端传入 client_id 和 redirect_uri，后端启动本地 OAuth 监听器完成授权流程
+/// 单次调用完成：本地临时 HTTP 监听 → 打开 Appwrite 原生 OAuth2 Token 授权页
+/// → 接收回调 tokenId/secret → 换取业务 Token 并落盘 → 返回认证结果。
 #[tauri::command]
-pub async fn auth_oauth_github(
-    client_id: String,
-    redirect_uri: String,
+pub async fn auth_oauth_start(
+    provider: Option<String>,
     api_client: State<'_, std::sync::Arc<dyn crate::api::CalendarApi>>,
     db: State<'_, Mutex<DatabaseConnection>>,
 ) -> Result<serde_json::Value, String> {
-    info!("[auth_oauth_github] GitHub OAuth 登录, client_id: {}", client_id);
-    let token_store = crate::auth::token::TokenStore::new();
-
-    // 创建 OAuth 配置
-    let oauth_config = crate::auth::oauth::OAuthConfig {
-        client_id: client_id.clone(),
-        client_secret: String::new(),
-        redirect_base: redirect_uri,
-    };
-
-    // 启动 OAuth 流程
-    let oauth = crate::auth::oauth::OAuthService::new(oauth_config);
-    let state = crate::auth::oauth::OAuthService::generate_state();
-    let _auth_url = oauth.get_authorization_url(&state);
-
-    // 监听回调（5分钟超时）
-    let callback = oauth
-        .listen_for_callback(300)
-        .await
-        .map_err(|e| format!("OAuth 回调监听失败: {}", e))?;
-
-    // 验证 state
-    if callback.state != state {
-        return Err("OAuth state 不匹配，可能遭受 CSRF 攻击".to_string());
-    }
-
-    // 用授权码调用 API 完成 OAuth
-    let response = api_client
-        .github_oauth(&callback.code, &callback.state)
-        .await
-        .map_err(|e| format!("GitHub OAuth 登录失败: {}", e))?;
-
-    // 保存 Token 到 SQLite 加密存储（应用重启时用于恢复登录状态）
-    {
-        let token_info = crate::auth::token::TokenInfo {
-            access_token: response.access_token.clone(),
-            refresh_token: response.refresh_token.clone(),
-            expires_at: chrono::Utc::now().timestamp_millis() + response.expires_in * 1000,
-            user_id: response.user_id,
-        };
-        let db_conn = db.lock().map_err(|e| format!("数据库锁获取失败: {}", e))?;
-        let conn = db_conn.get_connection();
-        if let Err(e) = token_store.save_tokens(&conn, &token_info) {
-            error!("[auth_oauth_github] 保存 Token 到数据库失败: {}", e);
-        } else {
-            info!("[auth_oauth_github] 已保存 Token 到数据库 (user_id={})", response.user_id);
-        }
-    }
-
-    // 获取用户资料并保存到本地数据库
-    match api_client.get_profile().await {
-        Ok(profile) => {
-            let db_conn = db.lock().map_err(|e| format!("数据库锁获取失败: {}", e))?;
-            let now = chrono::Utc::now().timestamp();
-            let _ = db_conn.execute(|conn| {
-                conn.execute("UPDATE local_users SET is_current = 0 WHERE is_current = 1", [])
-            });
-            let _ = db_conn.execute(|conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO local_users (user_id, email, display_name, is_current, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    rusqlite::params![profile.id, profile.email, profile.display_name, 1, now, now],
-                )
-            });
-        }
-        Err(e) => {
-            error!("[auth_oauth_github] 获取用户资料失败: {}, 清除已设置的 Token", e);
-            // 清除已设置的 Token，避免不一致状态
-            if let Some(proxy) = api_client
-                .as_ref()
-                .as_any()
-                .downcast_ref::<crate::api::ProxyApiClient>()
-            {
-                proxy.clear_inner_token().await;
-            } else if let Some(real_client) = api_client
-                .as_ref()
-                .as_any()
-                .downcast_ref::<crate::api::RealApiClient>()
-            {
-                real_client.clear_auth_token().await;
-            }
-            return Err(format!("GitHub OAuth 登录成功但获取用户信息失败: {}", e));
-        }
-    }
-
-    serde_json::to_value(&response).map_err(|e| format!("序列化失败: {}", e))
+    let provider = provider.unwrap_or_else(|| "github".to_string());
+    info!("[auth_oauth_start] 启动桌面端 Appwrite OAuth 登录, provider: {}", provider);
+    let api_arc = api_client.inner().clone();
+    let response = crate::auth::desktop_oauth::login_with_appwrite_oauth(&provider, &api_arc).await?;
+    crate::auth::desktop_oauth::persist_oauth_login(&response, &api_arc, db.inner()).await
 }
 
-/// 启动桌面端 Session 中转 OAuth 登录
+/// 取消正在进行的桌面端 OAuth 登录
 #[tauri::command]
-pub async fn auth_oauth_start(
-    provider: String,
-    app: tauri::AppHandle,
-    api_client: State<'_, std::sync::Arc<dyn crate::api::CalendarApi>>,
-) -> Result<String, String> {
-    info!("[auth_oauth_start] 启动桌面端 OAuth 登录, provider: {}", provider);
-
-    // 获取 API 接口地址和平台地址
-    let (api_base_url, platform_url) = if let Some(proxy) = api_client
-        .as_ref()
-        .as_any()
-        .downcast_ref::<crate::api::ProxyApiClient>()
-    {
-        (proxy.get_base_url(), proxy.get_platform_url())
-    } else if let Some(real_client) = api_client
-        .as_ref()
-        .as_any()
-        .downcast_ref::<crate::api::RealApiClient>()
-    {
-        (real_client.base_url().to_string(), real_client.base_url().to_string())
-    } else {
-        return Err("无法获取 API 配置".to_string());
-    };
-
-    let cancel_token = tokio_util::sync::CancellationToken::new();
-
-    crate::auth::desktop_oauth::start_oauth(
-        &provider,
-        &api_base_url,
-        &platform_url,
-        app,
-        cancel_token,
-    )
-    .await
+pub fn auth_oauth_cancel() -> serde_json::Value {
+    info!("[auth_oauth_cancel] 用户请求取消 OAuth 登录");
+    let cancelled = crate::auth::desktop_oauth::cancel_pending_oauth();
+    serde_json::json!({ "success": cancelled })
 }
-
 /// 退出登录
 #[tauri::command]
 pub async fn auth_logout(
@@ -2336,17 +2220,48 @@ pub async fn auth_logout(
     info!("[auth_logout] 退出登录");
     let token_store = crate::auth::token::TokenStore::new();
 
-    // 从本地数据库获取当前用户 ID（删除 Token 需要）
-    let user_id: Option<i64> = {
+    // 先取消可能正在进行的 OAuth 登录轮询
+    crate::auth::desktop_oauth::cancel_pending_oauth();
+
+    // 从本地数据库读取当前用户 ID 与加密 Token（用于通知服务端吊销 refresh token）
+    let (user_id, stored_tokens): (Option<i64>, Option<crate::auth::token::TokenInfo>) = {
         let db_conn = db.lock().map_err(|e| format!("数据库锁获取失败: {}", e))?;
         let conn = db_conn.get_connection();
-        conn.query_row(
+        let uid: Option<i64> = conn.query_row(
             "SELECT user_id FROM local_users WHERE is_current = 1 LIMIT 1",
             [],
             |row| row.get(0),
         )
-        .ok()
+        .ok();
+        let tokens = uid.and_then(|id| token_store.load_tokens(&conn, id).ok().flatten());
+        (uid, tokens)
     };
+
+    // 尽力通知后端吊销 Refresh Token（离线或 token 过期时忽略失败，本地登出照常完成）
+    if let Some(tokens) = &stored_tokens {
+        let base_url = if let Some(proxy) = api_client
+            .as_ref()
+            .as_any()
+            .downcast_ref::<crate::api::ProxyApiClient>()
+        {
+            proxy.get_base_url()
+        } else if let Some(real_client) = api_client
+            .as_ref()
+            .as_any()
+            .downcast_ref::<crate::api::RealApiClient>()
+        {
+            real_client.base_url().to_string()
+        } else {
+            String::new()
+        };
+        if !base_url.is_empty() {
+            let _ = reqwest::Client::new()
+                .post(format!("{}/auth/logout", base_url.trim_end_matches('/')))
+                .json(&serde_json::json!({ "refresh_token": tokens.refresh_token }))
+                .send()
+                .await;
+        }
+    }
 
     // 清除数据库中的加密 Token
     if let Some(uid) = user_id {
@@ -2406,13 +2321,84 @@ pub async fn auth_get_profile(
 #[tauri::command]
 pub async fn auth_refresh_token(
     api_client: State<'_, std::sync::Arc<dyn crate::api::CalendarApi>>,
+    db: State<'_, Mutex<DatabaseConnection>>,
 ) -> Result<bool, String> {
     info!("[auth_refresh_token] 刷新 Token");
 
-    // 尝试通过 get_profile 触发 HttpClient 自动刷新机制
-    match api_client.get_profile().await {
-        Ok(_) => {
-            info!("[auth_refresh_token] Token 有效或自动刷新成功");
+    // 取出当前 refresh_token（优先内存，其次 SQLite）
+    let mem_token = if let Some(proxy) = api_client
+        .as_ref()
+        .as_any()
+        .downcast_ref::<crate::api::ProxyApiClient>()
+    {
+        proxy.get_inner_token().await
+    } else if let Some(real_client) = api_client
+        .as_ref()
+        .as_any()
+        .downcast_ref::<crate::api::RealApiClient>()
+    {
+        real_client.get_auth_token().await
+    } else {
+        None
+    };
+
+    let refresh_token_str = match mem_token {
+        Some(ref t) if !t.refresh_token.is_empty() => t.refresh_token.clone(),
+        _ => {
+            let db_conn = db.lock().map_err(|e| format!("数据库锁获取失败: {}", e))?;
+            let conn = db_conn.get_connection();
+            let uid: Option<i64> = get_current_user_id(&conn);
+            match uid {
+                Some(uid) => crate::auth::token::TokenStore::new()
+                    .load_tokens(&conn, uid)
+                    .ok()
+                    .flatten()
+                    .map(|t| t.refresh_token)
+                    .unwrap_or_default(),
+                None => String::new(),
+            }
+        }
+    };
+
+    if refresh_token_str.is_empty() {
+        warn!("[auth_refresh_token] 无可用 refresh_token");
+        return Ok(false);
+    }
+
+    // 走带锁刷新路径，刷新成功后由持久化回调自动写回 SQLite
+    match api_client.refresh_token(&refresh_token_str).await {
+        Ok(resp) => {
+            info!("[auth_refresh_token] Token 刷新成功");
+            // 兜底回写一次内存中的最新 Token（持久化回调已正常执行时此处为幂等写）
+            let latest = if let Some(proxy) = api_client
+                .as_ref()
+                .as_any()
+                .downcast_ref::<crate::api::ProxyApiClient>()
+            {
+                proxy.get_inner_token().await
+            } else if let Some(real_client) = api_client
+                .as_ref()
+                .as_any()
+                .downcast_ref::<crate::api::RealApiClient>()
+            {
+                real_client.get_auth_token().await
+            } else {
+                None
+            };
+            if let Some(t) = latest {
+                let db_conn = db.lock().map_err(|e| format!("数据库锁获取失败: {}", e))?;
+                let conn = db_conn.get_connection();
+                let uid = get_current_user_id(&conn).unwrap_or(resp.user_id);
+                let _ = crate::auth::token::TokenStore::new().save_tokens(
+                    &conn,
+                    &crate::auth::token::TokenInfo {
+                        access_token: t.access_token,
+                        refresh_token: t.refresh_token,
+                        expires_at: t.expires_at,
+                        user_id: uid,
+                    },
+                );
+            }
             Ok(true)
         }
         Err(e) => {
@@ -2557,31 +2543,50 @@ pub async fn cloud_sync_trigger(
         download_response.server_time
     );
 
-    // 步骤 3：应用远端变更到本地 + 步骤 4：标记已同步（同步块）
-    let apply_conflicts = {
+    // 步骤 3：应用远端变更到本地 + 步骤 4：仅在全部成功时标记已同步（同步块）
+    let (apply_conflicts, upload_errors) = {
         let db_conn = db.lock().map_err(|e| format!("数据库锁获取失败: {}", e))?;
         let executor = crate::sync_engine::sync::SyncExecutor::new(&db_conn, (*api_client).clone());
 
         // 应用远端变更
         let apply_result = executor.apply_server_changes(user_id, &download_response.server_changes);
+        let upload_errors: Vec<String> = download_response
+            .failed
+            .iter()
+            .map(|f| {
+                format!(
+                    "部分条目上传失败: type={:?}, id={:?}, client_id={:?}, reason={}",
+                    f.r#type,
+                    f.id,
+                    f.client_id,
+                    f.reason.as_deref().unwrap_or("未知原因")
+                )
+            })
+            .collect();
 
-        // 标记本地变更为已同步
-        if !local_changes.is_empty() {
-            if let Err(e) = executor.mark_synced_batch(&local_changes) {
-                log::error!("[cloud_sync_trigger] 标记已同步失败: {}", e);
+        if apply_result.is_ok() && upload_errors.is_empty() {
+            // 只有全部上传成功且远端变更落库成功，才标记已同步并清理
+            if !local_changes.is_empty() {
+                if let Err(e) = executor.mark_synced_batch(&local_changes) {
+                    log::error!("[cloud_sync_trigger] 标记已同步失败: {}", e);
+                }
             }
+            if let Err(e) = executor.cleanup_synced(user_id) {
+                log::warn!("[cloud_sync_trigger] 清理已同步日志失败: {}", e);
+            }
+        } else {
+            log::warn!(
+                "[cloud_sync_trigger] 存在 {} 条上传失败或落库失败，保留本地 sync_log 不推进同步时间",
+                upload_errors.len()
+            );
         }
 
-        // 清理已同步的日志（避免 sync_log 无限增长）
-        if let Err(e) = executor.cleanup_synced(user_id) {
-            log::warn!("[cloud_sync_trigger] 清理已同步日志失败: {}", e);
-        }
-
-        apply_result
+        (apply_result, upload_errors)
     };
 
-    // 步骤 5：更新同步时间和 sync_token
-    {
+    // 全部成功时才推进 last_cloud_sync_at 与 sync_token
+    let sync_succeeded = apply_conflicts.is_ok() && upload_errors.is_empty();
+    if sync_succeeded {
         let db_conn = db.lock().map_err(|e| format!("数据库锁获取失败: {}", e))?;
         let _ = db_conn.execute(|conn| {
             conn.execute(
@@ -2601,33 +2606,35 @@ pub async fn cloud_sync_trigger(
     }
 
     // 组装结果
-    match apply_conflicts {
-        Ok(conflicts) => {
-            log::info!(
-                "[cloud_sync_trigger] 同步完成: 上传={}, 下载={}, 冲突={}, 服务端时间={}",
-                local_changes.len(),
-                downloaded_count,
-                conflicts,
-                download_response.server_time
-            );
-            Ok(serde_json::json!({
-                "success": true,
-                "uploaded": local_changes.len(),
-                "downloaded": downloaded_count,
-                "conflicts": conflicts,
-                "serverTime": download_response.server_time,
-                "errors": Vec::<String>::new(),
-            }))
-        }
-        Err(e) => {
+    if sync_succeeded {
+        let conflicts = apply_conflicts.unwrap_or(0);
+        log::info!(
+            "[cloud_sync_trigger] 同步完成: 上传={}, 下载={}, 冲突={}, 服务端时间={}",
+            local_changes.len(),
+            downloaded_count,
+            conflicts,
+            download_response.server_time
+        );
+        Ok(serde_json::json!({
+            "success": true,
+            "uploaded": local_changes.len(),
+            "downloaded": downloaded_count,
+            "conflicts": conflicts,
+            "serverTime": download_response.server_time,
+            "errors": Vec::<String>::new(),
+        }))
+    } else {
+        let mut errors = upload_errors;
+        if let Err(e) = apply_conflicts {
             log::error!("[cloud_sync_trigger] 应用远端变更失败: {}", e);
-            Ok(serde_json::json!({
-                "success": false,
-                "uploaded": local_changes.len(),
-                "downloaded": downloaded_count,
-                "errors": [format!("应用远端变更失败: {}", e)],
-            }))
+            errors.push(format!("应用远端变更失败: {}", e));
         }
+        Ok(serde_json::json!({
+            "success": false,
+            "uploaded": 0,
+            "downloaded": downloaded_count,
+            "errors": errors,
+        }))
     }
 }
 
@@ -2723,10 +2730,10 @@ pub async fn switch_api_config(
         .downcast_ref::<crate::api::ProxyApiClient>()
         .ok_or("API 客户端不支持运行时切换")?;
 
-    // 构建新配置
+    // 构建新配置（自动规范化末尾斜杠并迁移已下线的旧生产地址）
     let new_config = crate::api::ApiConfig {
-        api_url: api_url.clone(),
-        platform_url: platform_url.clone(),
+        api_url: crate::api::config::normalize_api_url(&api_url),
+        platform_url: crate::api::config::normalize_platform_url(&platform_url),
         github_client_id: crate::api::ApiConfig::from_env().github_client_id,
     };
 
@@ -2748,8 +2755,8 @@ pub async fn switch_api_config(
 
     serde_json::to_value(serde_json::json!({
         "success": true,
-        "apiUrl": api_url,
-        "platformUrl": platform_url,
+        "apiUrl": new_config.api_url,
+        "platformUrl": new_config.platform_url,
     }))
     .map_err(|e| format!("序列化失败: {}", e))
 }
@@ -2789,28 +2796,61 @@ pub fn set_log_level(level: String) -> Result<String, String> {
 #[cfg(target_os = "windows")]
 use crate::clock_hook::ClockHookManager;
 
-/// 启用时钟点击检测
+/// 启用时钟点击检测（异步执行，不阻塞 Tauri 主线程；返回结构化状态）
 #[cfg(target_os = "windows")]
 #[tauri::command]
-pub fn enable_clock_hook(
+pub async fn enable_clock_hook(
     app: tauri::AppHandle,
-    state: State<'_, Mutex<ClockHookManager>>,
-) -> Result<String, String> {
+    state: tauri::State<'_, Mutex<ClockHookManager>>,
+) -> Result<crate::clock_hook::ClockHookStatus, String> {
+    let _ = app;
     let mut manager = state.lock().map_err(|e| e.to_string())?;
-    manager.enable(app)
+    manager.enable(app.clone())
 }
 
-/// 禁用时钟点击检测
+/// 禁用时钟点击检测（立即恢复系统原生日历，无需重启）
 #[cfg(target_os = "windows")]
 #[tauri::command]
-pub fn disable_clock_hook(
-    state: State<'_, Mutex<ClockHookManager>>,
+pub async fn disable_clock_hook(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Mutex<ClockHookManager>>,
 ) -> Result<(), String> {
-    let mut manager = state.lock().map_err(|e| e.to_string())?;
-    manager.disable()
+    {
+        let mut manager = state.lock().map_err(|e| e.to_string())?;
+        manager.disable()?;
+    }
+    crate::clock_hook::popup_controller::hide_popup_immediate(&app);
+    Ok(())
 }
 
-/// 设置是否阻止系统日历弹窗
+/// 统一主开关命令：开启替换系统时钟日历，关闭立即还原（异步、无重启）
+#[cfg(target_os = "windows")]
+#[tauri::command]
+pub async fn set_clock_hook_enabled(
+    enabled: bool,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Mutex<ClockHookManager>>,
+) -> Result<crate::clock_hook::ClockHookStatus, String> {
+    let status = {
+        let mut manager = state.lock().map_err(|e| e.to_string())?;
+        if enabled {
+            manager.enable(app.clone())?;
+        } else {
+            manager.disable()?;
+        }
+        manager.get_status()
+    };
+    if !enabled {
+        crate::clock_hook::popup_controller::hide_popup_immediate(&app);
+        let _ = app.emit(
+            "clock-hook-detection-changed",
+            serde_json::json!({ "method": "", "clockCount": 0, "available": false }),
+        );
+    }
+    Ok(status)
+}
+
+/// 设置是否阻止系统日历弹窗（替换开启时强制拦截，此接口仅作兼容保留）
 #[cfg(target_os = "windows")]
 #[tauri::command]
 pub fn set_clock_hook_block_popup(
@@ -2822,27 +2862,70 @@ pub fn set_clock_hook_block_popup(
     Ok(())
 }
 
-/// 获取时钟点击检测状态
+/// 获取时钟点击检测方式名称字符串（空表示未启用/未定位）
 #[cfg(target_os = "windows")]
 #[tauri::command]
 pub fn get_clock_hook_status(
     state: State<'_, Mutex<ClockHookManager>>,
 ) -> String {
-    let manager = state.lock().unwrap();
-    manager.get_detection_method()
+    let manager = state.lock().unwrap_or_else(|e| e.into_inner());
+    let method = manager.get_detection_method();
+    if method.is_empty() {
+        "未启用".to_string()
+    } else {
+        method
+    }
 }
 
-/// 检查时钟点击检测功能是否可用
+/// 获取时钟替换结构化状态（enabled / available / method / clockCount）
+#[cfg(target_os = "windows")]
+#[tauri::command]
+pub fn get_clock_hook_status_info(
+    state: State<'_, Mutex<ClockHookManager>>,
+) -> crate::clock_hook::ClockHookStatus {
+    let manager = state.lock().unwrap_or_else(|e| e.into_inner());
+    manager.get_status()
+}
+
+/// 检查当前是否已定位到可拦截的系统时钟精确区域
 #[cfg(target_os = "windows")]
 #[tauri::command]
 pub fn is_clock_hook_available(
     state: State<'_, Mutex<ClockHookManager>>,
 ) -> bool {
-    let manager = state.lock().unwrap();
+    let manager = state.lock().unwrap_or_else(|e| e.into_inner());
     manager.is_available()
 }
 
-/// 弹出窗口区域结构（用于前端传递）
+/// 同步前端当前弹出窗口逻辑尺寸档位（供 Rust 物理像素定位换算）
+#[cfg(target_os = "windows")]
+#[tauri::command]
+pub fn sync_popup_logical_size(width: i32, height: i32) {
+    crate::clock_hook::popup_controller::set_logical_size(width, height);
+}
+
+/// 查询当前是否允许因失焦自动隐藏小面板（手动切换保护期内返回 false）
+#[cfg(target_os = "windows")]
+#[tauri::command]
+pub fn should_hide_popup_on_blur() -> bool {
+    crate::clock_hook::popup_controller::should_hide_on_blur()
+}
+
+/// 通过 Rust 状态机直接切换小面板（用于托盘右键菜单等入口，无时钟点击时定位到光标所在屏幕时钟附近）
+#[cfg(target_os = "windows")]
+#[tauri::command]
+pub fn toggle_calendar_popup_native(app: tauri::AppHandle) {
+    crate::clock_hook::popup_controller::toggle_near_cursor_monitor(&app);
+}
+
+/// 失焦自动隐藏请求（同步命令在主线程串行执行，与点击时钟显隐同队列，作为唯一写入者消除双写竞态）
+#[cfg(target_os = "windows")]
+#[tauri::command]
+pub fn request_blur_hide_popup(app: tauri::AppHandle) -> bool {
+    crate::clock_hook::popup_controller::request_blur_hide_on_main_thread(&app)
+}
+
+/// 弹出窗口区域结构（保留兼容字段）
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PopupRect {
@@ -2852,18 +2935,10 @@ pub struct PopupRect {
     pub bottom: i32,
 }
 
-/// 设置弹出窗口区域跟踪
+/// 设置弹出窗口区域跟踪（兼容保留的空实现：新版钩子直接通过 Win32 WindowFromPoint 实时判断自家小面板，消除 UAF 风险）
 #[cfg(target_os = "windows")]
 #[tauri::command]
-pub fn set_popup_window_rect(rect: Option<PopupRect>) -> Result<(), String> {
-    use crate::clock_hook::hook::set_popup_window_rect as set_rect;
-    let rect = rect.map(|r| windows::Win32::Foundation::RECT {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    });
-    set_rect(rect);
+pub fn set_popup_window_rect(_rect: Option<PopupRect>) -> Result<(), String> {
     Ok(())
 }
 
@@ -2871,19 +2946,37 @@ pub fn set_popup_window_rect(rect: Option<PopupRect>) -> Result<(), String> {
 
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
-pub fn enable_clock_hook() -> Result<String, String> {
+pub async fn enable_clock_hook() -> Result<String, String> {
     Err("此功能仅在 Windows 平台可用".to_string())
 }
 
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
-pub fn disable_clock_hook() -> Result<(), String> {
+pub async fn disable_clock_hook() -> Result<(), String> {
+    Err("此功能仅在 Windows 平台可用".to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClockHookStatusStub {
+    pub enabled: bool,
+    pub available: bool,
+    pub method: String,
+    pub clock_count: usize,
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tauri::command]
+pub async fn set_clock_hook_enabled(enabled: bool) -> Result<ClockHookStatusStub, String> {
+    let _ = enabled;
     Err("此功能仅在 Windows 平台可用".to_string())
 }
 
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
-pub fn set_clock_hook_block_popup(_block: bool) -> Result<(), String> {
+pub fn set_clock_hook_block_popup(block: bool) -> Result<(), String> {
+    let _ = block;
     Err("此功能仅在 Windows 平台可用".to_string())
 }
 
@@ -2895,7 +2988,35 @@ pub fn get_clock_hook_status() -> String {
 
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
+pub fn get_clock_hook_status_info() -> ClockHookStatusStub {
+    ClockHookStatusStub { enabled: false, available: false, method: String::new(), clock_count: 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tauri::command]
 pub fn is_clock_hook_available() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tauri::command]
+pub fn sync_popup_logical_size(width: i32, height: i32) {
+    let _ = (width, height);
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tauri::command]
+pub fn should_hide_popup_on_blur() -> bool {
+    true
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tauri::command]
+pub fn toggle_calendar_popup_native() {}
+
+#[cfg(not(target_os = "windows"))]
+#[tauri::command]
+pub fn request_blur_hide_popup() -> bool {
     false
 }
 
@@ -2911,7 +3032,8 @@ pub struct PopupRect {
 
 #[cfg(not(target_os = "windows"))]
 #[tauri::command]
-pub fn set_popup_window_rect(_rect: Option<PopupRect>) -> Result<(), String> {
+pub fn set_popup_window_rect(rect: Option<PopupRect>) -> Result<(), String> {
+    let _ = rect;
     Err("此功能仅在 Windows 平台可用".to_string())
 }
 
@@ -3116,42 +3238,17 @@ mod tests {
     }
 
     #[test]
-    fn test_sync_result_serialization() {
-        let result = SyncResult {
-            account_id: "acc-789".to_string(),
-            success: true,
-            events_synced: 10,
-            error: None,
-            synced_at: 1700000000,
-        };
-
-        let json = serde_json::to_string(&result).unwrap();
-        assert!(json.contains("acc-789"));
-        assert!(json.contains("true"));
-        assert!(json.contains("10"));
-    }
-
-    #[test]
-    fn test_sync_status_serialization() {
-        let status = SyncStatus {
-            account_id: "acc-101".to_string(),
-            syncing: false,
-            last_sync: Some(1700000000),
-            next_sync: Some(1700001800),
-            sync_interval: 30,
-        };
-
-        let json = serde_json::to_string(&status).unwrap();
-        assert!(json.contains("acc-101"));
-        assert!(json.contains("false"));
-        assert!(json.contains("30"));
-    }
-
-    #[test]
     fn test_account_type_equality() {
         assert_eq!(AccountType::Exchange, AccountType::Exchange);
         assert_eq!(AccountType::CalDav, AccountType::CalDav);
         assert_ne!(AccountType::Exchange, AccountType::CalDav);
+    }
+
+    #[test]
+    fn test_resolve_exchange_folder_id() {
+        assert_eq!(resolve_exchange_folder_id(None), "calendar");
+        assert_eq!(resolve_exchange_folder_id(Some("")), "calendar");
+        assert_eq!(resolve_exchange_folder_id(Some("  AQMkADNk  ")), "AQMkADNk");
     }
 }
 
@@ -3762,45 +3859,62 @@ pub async fn sync_push_pending(
         }
     };
 
-    // 步骤 3：应用远端变更 + 标记已同步（同步块）
-    let succeeded = {
+    // 步骤 3：应用远端变更 + 仅在全部成功时标记已同步（同步块）
+    let (succeeded, errors) = {
         let db_conn = db.lock().map_err(|_| DatabaseError::ConnectionError {
             message: "数据库连接锁获取失败".to_string(),
         })?;
         let executor = crate::sync_engine::sync::SyncExecutor::new(&db_conn, (*api_client).clone());
 
         // 应用远端变更
-        if let Err(e) = executor.apply_server_changes(uid, &download_response.server_changes) {
+        let apply_result = executor.apply_server_changes(uid, &download_response.server_changes);
+        let mut errors: Vec<String> = download_response
+            .failed
+            .iter()
+            .map(|f| {
+                format!(
+                    "部分条目上传失败: type={:?}, id={:?}, client_id={:?}, reason={}",
+                    f.r#type,
+                    f.id,
+                    f.client_id,
+                    f.reason.as_deref().unwrap_or("未知原因")
+                )
+            })
+            .collect();
+        if let Err(ref e) = apply_result {
             log::error!("[sync_push_pending] 应用远端变更失败: {}", e);
+            errors.push(format!("应用远端变更失败: {}", e));
         }
 
-        // 标记本地变更为已同步
-        let succeeded = executor.mark_synced_batch(&local_ids).unwrap_or(0);
+        if apply_result.is_ok() && errors.is_empty() {
+            // 全部成功才标记已同步、清理并推进同步时间
+            let succeeded = executor.mark_synced_batch(&local_ids).unwrap_or(0);
 
-        // 清理已同步的日志
-        if let Err(e) = executor.cleanup_synced(uid) {
-            log::warn!("[sync_push_pending] 清理已同步日志失败: {}", e);
-        }
+            if let Err(e) = executor.cleanup_synced(uid) {
+                log::warn!("[sync_push_pending] 清理已同步日志失败: {}", e);
+            }
 
-        // 更新同步时间
-        let _ = db_conn.execute(|conn| {
-            conn.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES ('last_cloud_sync_at', ?1)",
-                [download_response.server_time.to_string()],
-            )
-        });
-
-        // 更新同步令牌
-        if !download_response.sync_token.is_empty() {
             let _ = db_conn.execute(|conn| {
                 conn.execute(
-                    "INSERT OR REPLACE INTO settings (key, value) VALUES ('cloud_sync_token', ?1)",
-                    [download_response.sync_token.clone()],
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES ('last_cloud_sync_at', ?1)",
+                    [download_response.server_time.to_string()],
                 )
             });
-        }
 
-        succeeded
+            if !download_response.sync_token.is_empty() {
+                let _ = db_conn.execute(|conn| {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO settings (key, value) VALUES ('cloud_sync_token', ?1)",
+                        [download_response.sync_token.clone()],
+                    )
+                });
+            }
+
+            (succeeded, errors)
+        } else {
+            // 部分失败或落库失败：保留所有 pending 记录，下次幂等重试
+            (0, errors)
+        }
     };
 
     info!(
@@ -3812,7 +3926,7 @@ pub async fn sync_push_pending(
         pushed: pushed_count,
         succeeded,
         failed: pushed_count - succeeded,
-        errors: vec![],
+        errors,
     })
 }
 
@@ -3833,12 +3947,29 @@ pub async fn external_sync_start(
     let minutes = interval_minutes.unwrap_or(15);
     info!("[external_sync_start] 启动外部日历同步，间隔 {} 分钟", minutes);
 
+    // 启动前先停止并取出旧 timer，避免覆盖 app.manage 导致旧定时器残留
+    let old_timer: Option<crate::sync::SyncTimer> = {
+        if let Some(timer_mutex) = app.try_state::<std::sync::Mutex<Option<crate::sync::SyncTimer>>>() {
+            let mut guard = timer_mutex.lock().map_err(|e| format!("锁获取失败: {}", e))?;
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(old) = old_timer {
+        old.stop_timer().await;
+    }
+
     let engine = crate::sync::SyncEngine::new(app.clone());
     let timer = crate::sync::SyncTimer::new(std::sync::Arc::new(engine));
-
     timer.start_timer(minutes).await;
 
-    app.manage(std::sync::Mutex::new(Some(timer)));
+    if let Some(timer_mutex) = app.try_state::<std::sync::Mutex<Option<crate::sync::SyncTimer>>>() {
+        let mut guard = timer_mutex.lock().map_err(|e| format!("锁获取失败: {}", e))?;
+        *guard = Some(timer);
+    } else {
+        let _ = app.manage(std::sync::Mutex::new(Some(timer)));
+    }
 
     Ok(())
 }

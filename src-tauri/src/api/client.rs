@@ -26,6 +26,7 @@ impl RealApiClient {
     /// # 参数
     /// - `base_url`: API 基础 URL (如 "https://api.example.com/api/v1")
     pub fn new(base_url: String) -> Self {
+        let base_url = base_url.trim_end_matches('/').to_string();
         Self {
             http_client: HttpClient::new(base_url),
         }
@@ -50,6 +51,14 @@ impl RealApiClient {
     /// 清除认证 Token
     pub async fn clear_auth_token(&self) {
         self.http_client.clear_token().await;
+    }
+
+    /// 设置刷新 Token 成功后的持久化回调（自动落盘 SQLite，防止重启掉登录）
+    pub fn set_token_persist_callback<F>(&self, callback: F)
+    where
+        F: Fn(&crate::api::http_client::TokenInfo) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.http_client.set_token_persist_callback(callback);
     }
 
     /// 获取 API 基础 URL
@@ -114,15 +123,29 @@ impl CalendarApi for RealApiClient {
         Ok(response)
     }
 
+    /// Appwrite OAuth Token 交换业务 Token
+    ///
+    /// API 路径: POST /auth/oauth-exchange
+    async fn oauth_exchange(&self, user_id: &str, secret: &str) -> ApiResult<AuthResponse> {
+        let request = serde_json::json!({
+            "user_id": user_id,
+            "secret": secret,
+        });
+        let response: AuthResponse = self.http_client.post_no_auth("/auth/oauth-exchange", &request).await?;
+        self.set_auth_token(
+            response.access_token.clone(),
+            response.refresh_token.clone(),
+            response.expires_in,
+        ).await;
+        Ok(response)
+    }
+
     /// 刷新 Token
     ///
     /// API 路径: POST /auth/refresh
     async fn refresh_token(&self, refresh_token: &str) -> ApiResult<RefreshTokenResponse> {
-        let request = serde_json::json!({
-            "refresh_token": refresh_token,
-        });
-        // 刷新 Token 不需要认证 Token，使用 refresh_token 本身
-        self.http_client.post_no_auth("/auth/refresh", &request).await
+        // 统一走带 refresh_lock 的刷新路径，避免并发绕过锁导致 refresh_token 重放
+        self.http_client.refresh_token_explicit(refresh_token).await
     }
 
     /// 获取用户资料
@@ -198,11 +221,11 @@ impl CalendarApi for RealApiClient {
     // 事件 CRUD
     // ================================================================
 
-    /// 获取事件列表
+    /// 获取事件列表（raw_array=1 让后端返回桌面 Rust EventDTO 裸数组格式）
     ///
-    /// API 路径: GET /events?calendar_id={calendar_id}
+    /// API 路径: GET /events?calendar_id={calendar_id}&raw_array=1
     async fn get_events(&self, calendar_id: i64) -> ApiResult<Vec<EventDTO>> {
-        let path = format!("/events?calendar_id={}", calendar_id);
+        let path = format!("/events?calendar_id={}&raw_array=1&client=rust", calendar_id);
         self.http_client.get(&path).await
     }
 
@@ -210,14 +233,14 @@ impl CalendarApi for RealApiClient {
     ///
     /// API 路径: POST /events
     async fn create_event(&self, event: EventDTO) -> ApiResult<EventDTO> {
-        self.http_client.post("/events", &event).await
+        self.http_client.post("/events?raw_array=1&client=rust", &event).await
     }
 
     /// 更新事件
     ///
     /// API 路径: PUT /events/{id}
     async fn update_event(&self, event: EventDTO) -> ApiResult<EventDTO> {
-        let path = format!("/events/{}", event.id);
+        let path = format!("/events/{}?raw_array=1&client=rust", event.id);
         self.http_client.put(&path, &event).await
     }
 
@@ -234,11 +257,11 @@ impl CalendarApi for RealApiClient {
     // 待办 CRUD
     // ================================================================
 
-    /// 获取待办列表
+    /// 获取待办列表（raw_array=1 让后端返回桌面 Rust TodoDTO 裸数组格式）
     ///
-    /// API 路径: GET /todos?calendar_id={calendar_id}
+    /// API 路径: GET /todos?calendar_id={calendar_id}&raw_array=1
     async fn get_todos(&self, calendar_id: i64) -> ApiResult<Vec<TodoDTO>> {
-        let path = format!("/todos?calendar_id={}", calendar_id);
+        let path = format!("/todos?calendar_id={}&raw_array=1&client=rust", calendar_id);
         self.http_client.get(&path).await
     }
 
@@ -246,14 +269,14 @@ impl CalendarApi for RealApiClient {
     ///
     /// API 路径: POST /todos
     async fn create_todo(&self, todo: TodoDTO) -> ApiResult<TodoDTO> {
-        self.http_client.post("/todos", &todo).await
+        self.http_client.post("/todos?raw_array=1&client=rust", &todo).await
     }
 
     /// 更新待办
     ///
     /// API 路径: PUT /todos/{id}
     async fn update_todo(&self, todo: TodoDTO) -> ApiResult<TodoDTO> {
-        let path = format!("/todos/{}", todo.id);
+        let path = format!("/todos/{}?raw_array=1&client=rust", todo.id);
         self.http_client.put(&path, &todo).await
     }
 
@@ -274,7 +297,7 @@ mod tests {
     /// 测试 RealApiClient 创建
     #[test]
     fn test_real_api_client_creation() {
-        let client = RealApiClient::new("http://localhost:3000/api".to_string());
+        let _client = RealApiClient::new("http://localhost:3000/api".to_string());
         // 基础创建测试，实际网络请求需要 Mock 或真实后端
         assert!(true);
     }

@@ -1,6 +1,6 @@
 [package]
 name = "xiaohe-calendar"
-version = "0.2.0"
+version = "0.3.0"
 description = "小河日历 - 智能日历"
 authors = ["XiaoheTeam"]
 license = "MIT"
@@ -75,5 +75,10 @@ windows = { version = "0.62.2", features = [
     "Win32_System_LibraryLoader",
     "Win32_UI_Shell",
     "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_System_Threading",
+    "Win32_Security",
 ] }
 uiautomation = "0.24.4"

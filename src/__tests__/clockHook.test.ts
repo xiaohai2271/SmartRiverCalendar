@@ -63,4 +63,44 @@ describe('clockHook API', () => {
     // invoke 不应被调用
     expect(mockInvoke).not.toHaveBeenCalled()
   })
+
+  it('setClockHookEnabled(true) 调用 set_clock_hook_enabled 并返回结构化状态', async () => {
+    mockInvoke.mockResolvedValue({ enabled: true, available: true, method: 'UI 自动化定位', clockCount: 1 })
+    const { setClockHookEnabled } = await import('../utils/tauri')
+    const status = await setClockHookEnabled(true)
+    expect(mockInvoke).toHaveBeenCalledWith('set_clock_hook_enabled', { enabled: true })
+    expect(status.enabled).toBe(true)
+    expect(status.method).toBe('UI 自动化定位')
+    expect(status.clockCount).toBe(1)
+  })
+
+  it('setClockHookEnabled(false) 立即传递关闭指令', async () => {
+    mockInvoke.mockResolvedValue({ enabled: false, available: false, method: '', clockCount: 0 })
+    const { setClockHookEnabled } = await import('../utils/tauri')
+    const status = await setClockHookEnabled(false)
+    expect(mockInvoke).toHaveBeenCalledWith('set_clock_hook_enabled', { enabled: false })
+    expect(status.enabled).toBe(false)
+  })
+
+  it('setClockHookEnabled 在命令失败时抛出真实错误（供设置页回滚开关）', async () => {
+    mockInvoke.mockRejectedValue(new Error('SetWindowsHookExW 失败'))
+    const { setClockHookEnabled } = await import('../utils/tauri')
+    await expect(setClockHookEnabled(true)).rejects.toThrow('SetWindowsHookExW 失败')
+  })
+
+  it('getClockHookStatusInfo 返回后端实时定位状态', async () => {
+    mockInvoke.mockResolvedValue({ enabled: true, available: false, method: '', clockCount: 0 })
+    const { getClockHookStatusInfo } = await import('../utils/tauri')
+    const status = await getClockHookStatusInfo()
+    expect(mockInvoke).toHaveBeenCalledWith('get_clock_hook_status_info')
+    expect(status.enabled).toBe(true)
+    expect(status.available).toBe(false)
+  })
+
+  it('syncPopupLogicalSize 同步逻辑宽高参数', async () => {
+    mockInvoke.mockResolvedValue(undefined)
+    const { syncPopupLogicalSize } = await import('../utils/tauri')
+    await syncPopupLogicalSize(280, 400)
+    expect(mockInvoke).toHaveBeenCalledWith('sync_popup_logical_size', { width: 280, height: 400 })
+  })
 })

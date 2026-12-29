@@ -26,6 +26,7 @@ export function getDefaultAppSettings(): AppSettings {
     customReminderTitle: '',
     customReminderBody: '',
     clockHookEnabled: false,
+    // 兼容保留字段：替换模式开启时由 Rust 强制拦截系统日历弹窗，UI 不再单独暴露
     clockHookBlockPopup: false,
     proxyMode: 'none',
     proxyHost: '',

@@ -8,19 +8,28 @@ import { getValidCalendarId } from '@/utils/calendar-helpers'
 export const useTodoStore = defineStore('todo', () => {
   const todos = ref<Todo[]>([])
   const isInitialized = ref(false)
+  let initializePromise: Promise<void> | null = null
 
   async function initialize() {
     if (isInitialized.value) return
+    // 并发调用复用同一个进行中的初始化 Promise，避免重复加载互相覆盖
+    if (initializePromise) return initializePromise
 
-    try {
-      const { todoRepo } = usePlatform()
-      const loadedTodos = await todoRepo.getAll()
-      todos.value = loadedTodos
-      isInitialized.value = true
-      console.log('Todo store initialized:', todos.value.length)
-    } catch (error) {
-      console.error('Failed to initialize todo store:', error)
-    }
+    initializePromise = (async () => {
+      try {
+        const { todoRepo } = usePlatform()
+        const loadedTodos = await todoRepo.getAll()
+        todos.value = loadedTodos
+        isInitialized.value = true
+        console.log('Todo store initialized:', todos.value.length)
+      } catch (error) {
+        console.error('Failed to initialize todo store:', error)
+      } finally {
+        initializePromise = null
+      }
+    })()
+
+    return initializePromise
   }
 
   const pendingTodos = computed(() => todos.value.filter(t => !t.completed))

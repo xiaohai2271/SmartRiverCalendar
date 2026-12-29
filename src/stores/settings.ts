@@ -40,22 +40,30 @@ const DEFAULT_SETTINGS: AppSettings = {
 export const useSettingsStore = defineStore('settings', () => {
   const settings = ref<AppSettings>({ ...DEFAULT_SETTINGS })
 
+  // 单飞加载 Promise：外部可 await loadSettings() 获取真实持久化结果，避免启动时序竞态
+  let loadPromise: Promise<void> | null = null
+
   /**
    * 从 Repository 加载设置
    */
-  async function loadSettings(): Promise<void> {
-    try {
-      const { settingsRepo } = usePlatform()
-      const loaded = await settingsRepo.loadAppSettings()
-      settings.value = { ...DEFAULT_SETTINGS, ...loaded }
-    } catch (e) {
-      console.error('Failed to load settings:', e)
-      // 加载失败时保持默认值
+  function loadSettings(): Promise<void> {
+    if (!loadPromise) {
+      loadPromise = (async () => {
+        try {
+          const { settingsRepo } = usePlatform()
+          const loaded = await settingsRepo.loadAppSettings()
+          settings.value = { ...DEFAULT_SETTINGS, ...loaded }
+        } catch (e) {
+          console.error('Failed to load settings:', e)
+          loadPromise = null // 加载失败允许重试
+        }
+      })()
     }
+    return loadPromise
   }
 
   /**
-   * 保存设置到 Repository
+   * 保存设置到 Repository（失败记录日志不抛出，供普通非关键设置使用）
    */
   async function saveSettings(): Promise<void> {
     try {
@@ -64,6 +72,14 @@ export const useSettingsStore = defineStore('settings', () => {
     } catch (e) {
       console.error('Failed to save settings:', e)
     }
+  }
+
+  /**
+   * 严格保存设置：持久化失败时向上抛出异常，供需要回滚保证的关键开关（如系统时钟替换）使用
+   */
+  async function saveSettingsStrict(): Promise<void> {
+    const { settingsRepo } = usePlatform()
+    await settingsRepo.saveAppSettings(settings.value)
   }
 
   // 更新设置并自动保存，主题变更时广播给其他窗口（如弹窗）
@@ -92,6 +108,7 @@ export const useSettingsStore = defineStore('settings', () => {
     settings,
     loadSettings,
     saveSettings,
+    saveSettingsStrict,
     updateSettings,
     resetSettings
   }

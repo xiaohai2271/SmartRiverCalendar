@@ -54,6 +54,19 @@ pnpm test:coverage        # 测试覆盖率报告
 # Rust 测试 (src-tauri/)
 cargo test                # 所有 Rust 测试
 cargo test --lib          # 库单元测试
+
+# Web 子工程与 Appwrite 后端 (apps/)
+pnpm web:dev              # 纯静态官网开发服务器 (http://localhost:3002)
+pnpm web:build            # 构建纯静态官网
+pnpm web:test             # 运行官网组件测试
+pnpm console:dev          # 用户控制台开发服务器 (http://localhost:3001)
+pnpm console:build        # 构建用户控制台
+pnpm console:test         # 运行控制台单元测试
+pnpm server:test          # 运行 Appwrite Function 与服务端脚本测试
+pnpm appwrite:provision   # 幂等初始化远端 Appwrite 表/Bucket/Function/白名单
+pnpm appwrite:deploy      # 打包并部署 API Function 到自托管 Appwrite
+pnpm appwrite:smoke       # 对已部署 API 执行 16 项端到端冒烟测试
+pnpm release:publish      # 上传安装包到 Appwrite releases Bucket 并发布更新
 ```
 
 ## 技术栈
@@ -65,7 +78,7 @@ cargo test --lib          # 库单元测试
 | 状态管理 | Pinia (Composition API 风格) |
 | 平台抽象 | Repository 接口 + PlatformCapabilities |
 | 桌面端数据 | SQLite (tauri-plugin-sql)，离线优先 |
-| Web 端数据 | 远端 REST API，远程优先 |
+| Web 端数据 | Appwrite 后端 API（`https://calendar-api.functions.app.menghuan.life/v1`），远程优先 |
 | UI 组件 | Fluent UI Web Components |
 | 包管理 | pnpm |
 
@@ -90,10 +103,14 @@ cargo test --lib          # 库单元测试
 │   ├── types/              # TypeScript 类型定义（共享，两端一致）
 │   ├── utils/              # 纯工具函数 (date, lunar, helpers)
 │   └── styles/             # 样式文件
+├── apps/                   # Web 子工程（monorepo workspace）
+│   ├── web/                # 纯静态官网（App 介绍/截图/下载，不含登录逻辑）
+│   ├── console/            # 独立用户控制台（登录/注册/OAuth/资料/第三方日历/回收站）
+│   └── server/             # Appwrite 后端：schema.mjs + API Function + 部署/发布脚本
 ├── src-tauri/              # Rust 后端（仅桌面端）
 │   ├── src/                # Rust 源码（commands/caldav/exchange/clock_hook/updater 等）
 │   └── tauri.conf.json     # Tauri 配置
-└── .agents/skills/         # 技能文档 (7 个，按需加载)
+└── .agents/skills/         # 技能文档
 ```
 
 ## 技能导航
@@ -246,7 +263,9 @@ return null
 
 1. **架构约束**: 展示层不直接操作数据库，Store 不感知平台。数据流：`Vue → Store → Repository 接口 → 平台实现 → 数据源`
 2. **测试要求**: 提交前必须通过 `pnpm test:run`，覆盖率 > 50%
-3. **分支管理**: main 受保护，从 `origin/main` 拉取 `feature/` 或 `bugfix/` 分支，通过 PR 合并到 main
+3. **分支与版本发布管理**: 严格遵循 [`docs/version-and-branching.md`](./docs/version-and-branching.md)：
+   - `main` 受 GitHub 分支保护，禁止直接在 `main` 上开发或直接 push，必须从最新 `origin/main` 切 `feature/`、`fix/` 等分支并通过 PR 合并；合并后分支立即删除。
+   - 版本号遵循 SemVer 且禁止回跳/复用，必须一次性同步所有清单与常量并运行 `node scripts/verify-release.mjs` 校验；正式发版只能通过 `vX.Y.Z` tag 触发。
 4. **提交规范**: 遵循 [Angular Commit 规范](https://github.com/angular/angular/blob/22b96b9/CONTRIBUTING.md#-commit-message-guidelines)，内容单一
 5. **文档同步**: 业务流程变更需更新 `.agents/skills/calendar-business-flows/`
 6. **日志规范**: 关键业务节点必须输出日志，控制日志量级

@@ -5,6 +5,7 @@
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { availableMonitors, type Monitor, PhysicalPosition, LogicalSize } from '@tauri-apps/api/window'
 import { emit } from '@tauri-apps/api/event'
+import { invoke } from '@tauri-apps/api/core'
 import type { PopupWindowSize } from '@/types'
 import { POPUP_WINDOW_SIZES } from '@/types'
 
@@ -23,14 +24,40 @@ export interface PopupRect {
   bottom: number
 }
 
+/**
+ * @deprecated 新版钩子直接用 Win32 WindowFromPoint 判断点击是否落在自家小面板内，不再通过 IPC 同步矩形（消除 UAF 与延迟）。
+ * 保留空实现仅用于兼容旧调用与导出签名。
+ */
+export async function updatePopupWindowRect(_rect: PopupRect | null): Promise<void> {
+  return
+}
+
+/**
+ * @deprecated 由 Rust 钩子实时 WindowFromPoint + GetAncestor(GA_ROOT) 判断替代，不再做异步矩形同步。
+ */
+export async function syncPopupWindowRectFromWindow(_popupWindow: WebviewWindow): Promise<void> {
+  return
+}
+
+/**
+ * 把当前小面板逻辑尺寸档位同步给 Rust（用于物理像素定位换算）
+ */
+export async function syncPopupLogicalSizeToBackend(width: number, height: number): Promise<void> {
+  try {
+    await invoke('sync_popup_logical_size', { width, height })
+  } catch {
+    // 非 Windows 或命令尚未注册时忽略，Rust 端默认 medium 尺寸
+  }
+}
+
 /// 日历弹出窗口标签名
 const CALENDAR_POPUP_LABEL = 'calendar-popup'
 
 /// 防抖定时器
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
 
-/// 防抖延迟时间（毫秒）
-const DEBOUNCE_DELAY = 300
+/// 防抖延迟时间（毫秒）：仅保留给托盘菜单回退入口做短合并，时钟点击已由 Rust 零延迟接管
+const DEBOUNCE_DELAY = 120
 
 /// 竞态保护状态标志
 let isTransitioning = false
@@ -73,30 +100,35 @@ let pendingParams: PendingToggleParams = {}
  */
 export function calculatePopupPosition(
   clockRect: PopupRect,
-  monitor: Monitor
+  monitor: Monitor,
+  options?: { logicalWidth?: number; logicalHeight?: number; gapPhysical?: number }
 ): { x: number; y: number } {
+  const scale = monitor.scaleFactor && monitor.scaleFactor > 0 ? monitor.scaleFactor : 1
+  // 逻辑尺寸乘显示器缩放比换算为物理像素，避免高 DPI 下飞出屏幕
+  const width = Math.round((options?.logicalWidth ?? POPUP_WIDTH) * scale)
+  const height = Math.round((options?.logicalHeight ?? POPUP_HEIGHT) * scale)
+  const margin = Math.round(POPUP_MARGIN * scale)
+  const gap = options?.gapPhysical ?? 0
   const monitorRight = monitor.position.x + monitor.size.width
   const monitorTop = monitor.position.y
 
   // 水平位置：弹出窗口右边缘与时钟区域右边缘对齐
-  let x = clockRect.right - POPUP_WIDTH
+  let x = clockRect.right - width
 
   // 垂直位置：弹出窗口紧贴时钟区域上方（即紧贴任务栏上方）
-  // clockRect.top 是任务栏内时钟区域的顶部坐标
-  // 弹出窗口底部对齐到 clockRect.top，实现紧贴任务栏
-  let y = clockRect.top - POPUP_HEIGHT
+  let y = clockRect.top - height - gap
 
   // 水平边界检查
-  if (x < monitor.position.x + POPUP_MARGIN) {
-    x = monitor.position.x + POPUP_MARGIN
+  if (x < monitor.position.x + margin) {
+    x = monitor.position.x + margin
   }
-  if (x + POPUP_WIDTH > monitorRight - POPUP_MARGIN) {
-    x = monitorRight - POPUP_WIDTH - POPUP_MARGIN
+  if (x + width > monitorRight - margin) {
+    x = monitorRight - width - margin
   }
 
   // 垂直边界检查：如果弹出窗口超出显示器上边界，改为向下弹出
-  if (y < monitorTop + POPUP_MARGIN) {
-    y = clockRect.bottom + POPUP_MARGIN
+  if (y < monitorTop + margin) {
+    y = clockRect.bottom + margin
   }
 
   return { x, y }
@@ -205,20 +237,29 @@ async function positionPopupWindow(
     }
 
     if (targetMonitor) {
-      const position = calculatePopupPosition(clockRect, targetMonitor)
+      const size = typeof popupWindow.innerSize === 'function'
+        ? await popupWindow.innerSize().catch(() => null)
+        : null
+      const scale = targetMonitor.scaleFactor && targetMonitor.scaleFactor > 0 ? targetMonitor.scaleFactor : 1
+      // 用当前真实内尺寸除以缩放比得到逻辑宽高，再精确换算回物理像素
+      const logicalW = size ? Math.round(size.width / scale) : POPUP_WIDTH
+      const logicalH = size ? Math.round(size.height / scale) : POPUP_HEIGHT
+      const position = calculatePopupPosition(clockRect, targetMonitor, { logicalWidth: logicalW, logicalHeight: logicalH })
       await positionWindowManually(popupWindow, position.x, position.y)
     } else {
       console.warn('[useCalendarPopup] 无法确定目标显示器')
     }
   } else {
-    // 没有时钟区域坐标时，定位到主显示器右下角（任务栏时间大致区域上方）
-    // 使用屏幕底部减去弹出窗口高度，紧贴任务栏上方
+    // 没有时钟区域坐标时，定位到主显示器右下角（使用显示器缩放比换算物理尺寸与任务栏高度）
     const primaryMonitor = getPrimaryMonitor(monitors)
     if (primaryMonitor) {
-      const x = primaryMonitor.position.x + primaryMonitor.size.width - POPUP_WIDTH - POPUP_MARGIN
-      // 估算任务栏高度（Windows 通常约 40-48 逻辑像素），弹出窗口紧贴其上
-      const estimatedTaskbarHeight = 48
-      const y = primaryMonitor.position.y + primaryMonitor.size.height - estimatedTaskbarHeight - POPUP_HEIGHT
+      const scale = primaryMonitor.scaleFactor && primaryMonitor.scaleFactor > 0 ? primaryMonitor.scaleFactor : 1
+      const physW = Math.round(POPUP_WIDTH * scale)
+      const physH = Math.round(POPUP_HEIGHT * scale)
+      const margin = Math.round(POPUP_MARGIN * scale)
+      const x = primaryMonitor.position.x + primaryMonitor.size.width - physW - margin
+      const estimatedTaskbarHeight = Math.round(48 * scale)
+      const y = primaryMonitor.position.y + primaryMonitor.size.height - estimatedTaskbarHeight - physH
       await positionWindowManually(popupWindow, x, y)
     }
   }
@@ -260,15 +301,16 @@ export async function showCalendarPopup(
     // 定位弹出窗口（使用 positioner 插件或手动定位）
     await positionPopupWindow(popupWindow, clockRect)
 
-    // 显示窗口并聚焦
+    // 显示窗口
     await popupWindow.show()
+    // 在 setFocus() 之前写入窗口物理矩形，防止 Windows 鼠标钩子把窗口底部误判为时钟区域
+    await syncPopupWindowRectFromWindow(popupWindow)
     await popupWindow.setFocus()
 
     // 通知提醒窗口精简面板已显示
-    await emit('calendar-popup-visibility-changed', { visible: true })
+    await safeTauriEmit('calendar-popup-visibility-changed', { visible: true })
+    await emitPopupVisibilityChanged(true)
 
-    // 调用 Rust 命令更新区域跟踪
-    // TODO (Task 7): 调用 start_tracking_popup_region 命令
     console.log('[useCalendarPopup] 弹出窗口已显示')
   } catch (error) {
     console.error('[useCalendarPopup] 显示弹出窗口失败:', error)
@@ -282,10 +324,11 @@ export async function showCalendarPopup(
 
 /**
  * 隐藏日历弹出窗口
+ * @param options.force 跳过过渡状态拦截（用于 Esc、右键跳转主界面、失焦自动隐藏等视图内主动隐藏）
  */
-export async function hideCalendarPopup(): Promise<void> {
+export async function hideCalendarPopup(options?: { force?: boolean }): Promise<void> {
   // 竞态保护：如果正在过渡中，直接返回
-  if (isTransitioning) {
+  if (isTransitioning && !options?.force) {
     console.log('[useCalendarPopup] 正在过渡中，忽略隐藏请求')
     return
   }
@@ -297,6 +340,9 @@ export async function hideCalendarPopup(): Promise<void> {
     // 实时查询：如果已经隐藏，直接返回
     if (!(await isPopupWindowVisible())) {
       console.log('[useCalendarPopup] 弹出窗口已隐藏，忽略重复请求')
+      // 仍清理区域矩形与托盘菜单勾选状态，避免历史残留
+      await updatePopupWindowRect(null)
+      await emitPopupVisibilityChanged(false)
       isTransitioning = false
       return
     }
@@ -309,12 +355,13 @@ export async function hideCalendarPopup(): Promise<void> {
     }
 
     await popupWindow.hide()
+    await updatePopupWindowRect(null)
 
     // 通知提醒窗口精简面板已隐藏
-    await emit('calendar-popup-visibility-changed', { visible: false })
+    await safeTauriEmit('calendar-popup-visibility-changed', { visible: false })
+    // 同步托盘右键菜单「日历面板」checked 状态
+    await emitPopupVisibilityChanged(false)
 
-    // 调用 Rust 命令停止区域跟踪
-    // TODO (Task 7): 调用 stop_tracking_popup_region 命令
     console.log('[useCalendarPopup] 弹出窗口已隐藏')
   } catch (error) {
     console.error('[useCalendarPopup] 隐藏弹出窗口失败:', error)
@@ -371,6 +418,17 @@ export async function toggleCalendarPopup(
       await emitPopupVisibilityChanged(true)
     }
   }, DEBOUNCE_DELAY)
+}
+
+/**
+ * 安全发送 Tauri 事件（非 Tauri 环境或 emit 失败时仅告警，不影响窗口主流程）
+ */
+async function safeTauriEmit(event: string, payload?: unknown): Promise<void> {
+  try {
+    await emit(event, payload)
+  } catch (error) {
+    console.warn(`[useCalendarPopup] 发送事件 ${event} 失败（非 Tauri 环境可忽略）:`, error)
+  }
 }
 
 /**
@@ -502,10 +560,16 @@ export function checkWindowBounds(
 
 /**
  * 设置弹出窗口大小
- * 设置窗口大小后自动检查边界，确保窗口完全可见
+ * 默认设置窗口大小后重新定位到右下角；视图内部聚焦/日常应用尺寸时传 { reposition: false, onlyIfChanged: true } 避免窗口瞬移
  * @param size 窗口尺寸类型（'small' | 'medium' | 'large'）
+ * @param options.onlyIfChanged 当前尺寸与目标尺寸一致时跳过调整
+ * @param options.reposition 是否重定位到右下角（默认 true，保持原有兼容行为）
  */
-export async function setPopupWindowSize(size: PopupWindowSize): Promise<void> {
+export async function setPopupWindowSize(
+  size: PopupWindowSize,
+  options?: { onlyIfChanged?: boolean; reposition?: boolean }
+): Promise<void> {
+  const reposition = options?.reposition ?? true
   try {
     const popupWindow = await WebviewWindow.getByLabel(CALENDAR_POPUP_LABEL)
 
@@ -520,6 +584,28 @@ export async function setPopupWindowSize(size: PopupWindowSize): Promise<void> {
     if (!dimensions) {
       console.error(`[useCalendarPopup] 不支持的窗口尺寸: ${size}`)
       return
+    }
+
+    // 同步逻辑宽高到 Rust 小面板控制器（保证下次点时钟定位使用当前尺寸档位）
+    void syncPopupLogicalSizeToBackend(dimensions.width, dimensions.height)
+
+    // 仅在尺寸确实变化时才调整（视图获得焦点等高频场景）
+    // 注意：innerSize() 返回物理像素，目标 dimensions 是逻辑像素，需用窗口所在显示器缩放比换算后比较
+    if (options?.onlyIfChanged && typeof popupWindow.innerSize === 'function') {
+      const currentInner = await popupWindow.innerSize()
+      let scale = 1
+      try {
+        if (typeof popupWindow.scaleFactor === 'function') {
+          scale = (await popupWindow.scaleFactor()) || 1
+        }
+      } catch {
+        scale = 1
+      }
+      const expectedPhysW = Math.round(dimensions.width * scale)
+      const expectedPhysH = Math.round(dimensions.height * scale)
+      if (Math.abs(currentInner.width - expectedPhysW) <= 1 && Math.abs(currentInner.height - expectedPhysH) <= 1) {
+        return
+      }
     }
 
     // 获取窗口当前位置
@@ -546,17 +632,35 @@ export async function setPopupWindowSize(size: PopupWindowSize): Promise<void> {
       return
     }
 
-    // 在设置大小后，重新定位窗口到右下角
-    // 获取窗口所在的显示器
+    if (!reposition) {
+      // 仅调整尺寸，不强制重定位到右下角；仅当新尺寸导致窗口越界时做最小平移回屏幕内
+      await popupWindow.setSize(new LogicalSize(dimensions.width, dimensions.height))
+      const scale = targetMonitor.scaleFactor && targetMonitor.scaleFactor > 0 ? targetMonitor.scaleFactor : 1
+      const bounds = checkWindowBounds(
+        { x: currentPosition.x, y: currentPosition.y },
+        { width: Math.round(dimensions.width * scale), height: Math.round(dimensions.height * scale) },
+        { ...targetMonitor, position: targetMonitor.position, size: targetMonitor.size }
+      )
+      if (bounds.needsAdjustment) {
+        await popupWindow.setPosition(new PhysicalPosition(bounds.x, bounds.y))
+      }
+      await syncPopupWindowRectFromWindow(popupWindow)
+      console.log(`[useCalendarPopup] 窗口尺寸已更新（保持原位置）: ${dimensions.width}x${dimensions.height}`)
+      return
+    }
+
+    // 重新定位窗口到右下角（全程按显示器缩放比使用物理像素）
+    const scale = targetMonitor.scaleFactor && targetMonitor.scaleFactor > 0 ? targetMonitor.scaleFactor : 1
+    const physW = Math.round(dimensions.width * scale)
+    const physH = Math.round(dimensions.height * scale)
+    const margin = Math.round(POPUP_MARGIN * scale)
     const monitorRight = targetMonitor.position.x + targetMonitor.size.width
     const monitorBottom = targetMonitor.position.y + targetMonitor.size.height
 
-    // 估算任务栏高度（Windows 通常约 40-48 逻辑像素）
-    const estimatedTaskbarHeight = 48
+    const estimatedTaskbarHeight = Math.round(48 * scale)
 
-    // 新位置：窗口右边缘距离显示器右边缘 POPUP_MARGIN，底部紧贴任务栏上方
-    const newX = monitorRight - dimensions.width - POPUP_MARGIN
-    const newY = monitorBottom - estimatedTaskbarHeight - dimensions.height
+    const newX = monitorRight - physW - margin
+    const newY = monitorBottom - estimatedTaskbarHeight - physH
 
     // 设置窗口大小
     await popupWindow.setSize(new LogicalSize(dimensions.width, dimensions.height))
@@ -564,6 +668,7 @@ export async function setPopupWindowSize(size: PopupWindowSize): Promise<void> {
     // 设置窗口位置
     await popupWindow.setPosition(new PhysicalPosition(newX, newY))
     console.log(`[useCalendarPopup] 窗口已调整到右下角位置: (${newX}, ${newY}), 大小: ${dimensions.width}x${dimensions.height}`)
+    await syncPopupWindowRectFromWindow(popupWindow)
   } catch (error) {
     console.error('[useCalendarPopup] 设置窗口大小失败:', error)
     throw error

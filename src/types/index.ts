@@ -107,8 +107,8 @@ export interface AppSettings {
   customReminderTitle: string // 自定义通知标题模板
   customReminderBody: string // 自定义通知正文模板
   // 系统集成设置
-  clockHookEnabled: boolean // 是否启用系统时钟点击唤醒
-  clockHookBlockPopup: boolean // 是否阻止系统日历弹窗
+  clockHookEnabled: boolean // 是否启用「点击系统时钟打开日历面板（替代系统日历）」
+  clockHookBlockPopup: boolean // 兼容保留字段：新版替换模式开启时强制拦截系统弹窗
   // 网络代理设置
   proxyMode: 'none' | 'system' | 'custom' // 代理模式：none(不走代理) | system(系统代理) | custom(自定义代理)
   proxyHost: string // 自定义代理主机地址

@@ -228,6 +228,7 @@ describe('auth Store', () => {
       expect(result).toBe(false)
       expect(store.isAuthenticated).toBe(false)
       expect(store.user).toBeNull()
+      expect(mockAuthRepo.logout).toHaveBeenCalledTimes(1)
     })
 
     it('登录失败保持未登录状态', async () => {
@@ -248,6 +249,7 @@ describe('auth Store', () => {
       expect(result).toBe(false)
       expect(store.isAuthenticated).toBe(false)
       expect(store.user).toBeNull()
+      expect(mockAuthRepo.logout).not.toHaveBeenCalled()
     })
   })
 
@@ -281,6 +283,30 @@ describe('auth Store', () => {
       expect(result).toBe(true)
       expect(store.isAuthenticated).toBe(true)
       expect(store.user).toEqual(mockUser)
+    })
+
+    it('注册成功但获取用户信息失败时回滚并清理 token', async () => {
+      mockEncryptPassword.mockResolvedValueOnce('encrypted-password')
+      mockAuthRepo.register.mockResolvedValueOnce({
+        userId: 1,
+        accessToken: 'access-token',
+        refreshToken: 'refresh-token',
+        expiresIn: 3600,
+      })
+      mockAuthRepo.getCurrentUser.mockRejectedValueOnce(new Error('获取失败'))
+      mockAuthRepo.logout.mockResolvedValueOnce(undefined)
+
+      const { useAuthStore } = await import('../stores/auth')
+      const store = useAuthStore()
+      const result = await store.register({
+        username: 'failuser',
+        email: 'failuser@example.com',
+        password: 'password',
+      })
+
+      expect(result).toBe(false)
+      expect(store.isAuthenticated).toBe(false)
+      expect(mockAuthRepo.logout).toHaveBeenCalledTimes(1)
     })
   })
 

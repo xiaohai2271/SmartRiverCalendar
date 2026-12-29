@@ -172,34 +172,6 @@ describe('AuthService', () => {
     })
   })
 
-  describe('githubLogin', () => {
-    it('应该调用 safeInvoke auth_oauth_github 命令并返回认证响应和用户信息', async () => {
-      mockSafeInvoke.mockResolvedValueOnce({
-        user_id: 1,
-        access_token: 'access-token',
-        refresh_token: 'refresh-token',
-        expires_in: 3600,
-      })
-      mockAuthRepo.getCurrentUser.mockResolvedValueOnce({
-        id: '1',
-        email: 'github@example.com',
-        displayName: 'GitHub 用户',
-        provider: 'github',
-      })
-
-      const result = await authService.githubLogin('client-id', 'http://localhost/callback')
-
-      expect(mockSafeInvoke).toHaveBeenCalledWith('auth_oauth_github', {
-        clientId: 'client-id',
-        redirectUri: 'http://localhost/callback',
-      })
-      expect(result).not.toBeNull()
-      expect(result?.authResponse.userId).toBe(1)
-      expect(result?.user).not.toBeNull()
-      expect(result?.user?.email).toBe('github@example.com')
-    })
-  })
-
   describe('refreshToken', () => {
     it('刷新成功返回 true', async () => {
       mockAuthRepo.refreshToken.mockResolvedValueOnce(true)

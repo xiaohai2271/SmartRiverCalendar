@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::Mutex;
 use tauri::{Emitter, Listener, Manager};
@@ -79,6 +79,7 @@ pub fn run() {
     };
     log::info!("API 客户端初始化完成，api_url: {}, platform_url: {}", api_config.api_url, api_config.platform_url);
     let api_client: std::sync::Arc<dyn api::CalendarApi> = std::sync::Arc::new(api::ProxyApiClient::new(api_config));
+    let api_client_for_setup = api_client.clone();
 
     // 时钟点击检测管理器（仅 Windows）
     #[cfg(target_os = "windows")]
@@ -113,8 +114,53 @@ pub fn run() {
         app_builder = app_builder.plugin(tauri_plugin_mcp_bridge::init());
     }
 
-    app_builder
-        .setup(|app| {
+    let app = app_builder
+        .setup(move |app| {
+            // 预缓存 calendar-popup 顶层窗口 HWND，供鼠标钩子无锁判断点击是否在自家面板内
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(popup_win) = app.get_webview_window("calendar-popup") {
+                    if let Ok(h) = popup_win.hwnd() {
+                        crate::clock_hook::popup_controller::cache_popup_hwnd(h.0 as isize);
+                    }
+                }
+            }
+
+            // 挂载 Token 刷新持久化回调：HttpClient 刷新成功后立即把新 Token 加密写入 SQLite，
+            // 避免 refresh_token 轮换后 SQLite 中仍是旧值导致重启掉登录。
+            if let Some(proxy) = api_client_for_setup
+                .as_ref()
+                .as_any()
+                .downcast_ref::<api::ProxyApiClient>()
+            {
+                let app_handle = app.handle().clone();
+                proxy.set_token_persist_callback(move |t| {
+                    let db_state = app_handle
+                        .try_state::<Mutex<DatabaseConnection>>()
+                        .ok_or_else(|| "数据库状态未初始化".to_string())?;
+                    let db_conn = db_state
+                        .lock()
+                        .map_err(|e| format!("数据库锁获取失败: {}", e))?;
+                    let conn = db_conn.get_connection();
+                    let user_id: i64 = conn
+                        .query_row(
+                            "SELECT user_id FROM local_users WHERE is_current = 1 LIMIT 1",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| format!("查询当前用户 ID 失败: {}", e))?;
+                    let token_info = auth::token::TokenInfo {
+                        access_token: t.access_token.clone(),
+                        refresh_token: t.refresh_token.clone(),
+                        expires_at: t.expires_at,
+                        user_id,
+                    };
+                    auth::token::TokenStore::new()
+                        .save_tokens(&conn, &token_info)
+                        .map_err(|e| e.to_string())
+                });
+            }
+
             #[cfg(desktop)]
             {
                 use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder};
@@ -192,7 +238,7 @@ pub fn run() {
                                         let _ = popup.set_focus();
                                     }
                                     // 更新菜单项 checked 状态
-                                    let _ = show_popup.set_checked(app, !visible);
+                                    let _ = show_popup.set_checked(!visible);
                                 }
                             }
                         }
@@ -288,20 +334,14 @@ pub fn run() {
                         // calendar-popup 窗口：阻止关闭，改为隐藏
                         api.prevent_close();
                         let _ = window.hide();
-                        // 通知前端更新菜单状态
+                        // 直接同步托盘菜单勾选状态与小面板控制状态（不依赖主窗口前端中转）
                         let app = window.app_handle();
                         let _ = app.emit("popup-hidden", ());
-                    } else {
-                        // main 窗口：程序退出时确保清理 Hook（仅 Windows）
-                        #[cfg(target_os = "windows")]
-                        {
-                            use crate::clock_hook::ClockHookManager;
-                            let state = window.app_handle().state::<Mutex<ClockHookManager>>();
-                            if let Ok(mut manager) = state.lock() {
-                                let _ = manager.disable();
-                            };
-                        }
+                        let _ = app.emit("popup-visibility-changed", serde_json::json!({ "visible": false }));
+                        let _ = app.emit("calendar-popup-visibility-changed", serde_json::json!({ "visible": false }));
                     }
+                    // main 窗口关闭（最小化到托盘）时不卸载时钟 Hook；
+                    // 只有应用真正退出时才在 RunEvent::Exit 中统一执行 shutdown 清理。
                 }
                 tauri::WindowEvent::Focused(focused) => {
                     // main 窗口：当窗口失去焦点且启用了自动隐藏时，隐藏窗口
@@ -333,13 +373,7 @@ pub fn run() {
             commands::is_window_visible,
             commands::connect_exchange,
             commands::connect_caldav,
-            commands::get_all_accounts,
-            commands::delete_account,
             commands::get_external_calendars,
-            commands::sync_now,
-            commands::sync_all,
-            commands::get_sync_status,
-            commands::set_sync_interval,
             commands::create_external_event,
             commands::get_external_events,
             commands::update_external_event,
@@ -347,10 +381,16 @@ pub fn run() {
             // 时钟点击检测命令
             commands::enable_clock_hook,
             commands::disable_clock_hook,
+            commands::set_clock_hook_enabled,
             commands::set_clock_hook_block_popup,
             commands::get_clock_hook_status,
+            commands::get_clock_hook_status_info,
             commands::is_clock_hook_available,
             commands::set_popup_window_rect,
+            commands::sync_popup_logical_size,
+            commands::should_hide_popup_on_blur,
+            commands::toggle_calendar_popup_native,
+            commands::request_blur_hide_popup,
             // 本地日历命令
             commands::get_calendars,
             commands::create_calendar,
@@ -417,8 +457,8 @@ pub fn run() {
             commands::auth_check_status,
             commands::auth_login,
             commands::auth_register,
-            commands::auth_oauth_github,
             commands::auth_oauth_start,
+            commands::auth_oauth_cancel,
             commands::auth_logout,
             commands::auth_get_profile,
             commands::auth_refresh_token,
@@ -437,6 +477,22 @@ pub fn run() {
             commands::external_sync_trigger,
             commands::external_sync_stop,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        #[cfg(not(target_os = "windows"))]
+        let _ = app_handle;
+        if let tauri::RunEvent::Exit = event {
+            // 应用真正退出时统一清理时钟钩子与小面板（幂等）
+            // 即使未开启开关也是安全的 no-op；若进程被强杀则由 Windows 自动回收全部全局钩子
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(state) = app_handle.try_state::<Mutex<clock_hook::ClockHookManager>>() {
+                    let mut manager = state.lock().unwrap_or_else(|e| e.into_inner());
+                    manager.shutdown(Some(app_handle));
+                }
+            }
+        }
+    });
 }

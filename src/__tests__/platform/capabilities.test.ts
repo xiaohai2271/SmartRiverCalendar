@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import type { PlatformCapabilities } from '@/platform/capabilities'
+import { webCapabilities } from '@/platform/web/capabilities'
 
 describe('PlatformCapabilities', () => {
   it('应包含数据存储相关能力', () => {
@@ -51,12 +52,13 @@ describe('PlatformCapabilities', () => {
       hasMinimizeToTray: false,
       hasProxySettings: false,
       hasOAuthCallback: false,
-      hasSsoLogin: true,
+      hasSsoLogin: false,
       hasBackgroundSync: false,
       hasIncrementalSync: false,
       hasClientConflictResolution: false,
     }
     expect(caps.hasLocalDatabase).toBe(false)
     expect(caps.hasSystemNotification).toBe(true)
+    expect(webCapabilities.hasSsoLogin).toBe(false)
   })
 })

@@ -174,7 +174,7 @@
           <span class="item-desc">系统托盘精简悬浮挂件的日期面板显示农历信息</span>
         </div>
         <label class="toggle-wrapper">
-          <input type="checkbox" v-model="popupSettingsStore.settings.popupShowLunar" @change="savePopupSettings" class="toggle-input" />
+          <input type="checkbox" :checked="popupSettingsStore.settings.popupShowLunar" @change="handlePopupToggle('popupShowLunar', ($event.target as HTMLInputElement).checked)" class="toggle-input" data-testid="popup-toggle-lunar" />
           <span class="toggle-slider"></span>
         </label>
       </div>
@@ -185,7 +185,7 @@
           <span class="item-desc">悬浮挂件中显示中国传统农历节日</span>
         </div>
         <label class="toggle-wrapper">
-          <input type="checkbox" v-model="popupSettingsStore.settings.popupShowLunarFestival" @change="savePopupSettings" class="toggle-input" />
+          <input type="checkbox" :checked="popupSettingsStore.settings.popupShowLunarFestival" @change="handlePopupToggle('popupShowLunarFestival', ($event.target as HTMLInputElement).checked)" class="toggle-input" />
           <span class="toggle-slider"></span>
         </label>
       </div>
@@ -196,7 +196,7 @@
           <span class="item-desc">悬浮挂件日历网格中展示节气</span>
         </div>
         <label class="toggle-wrapper">
-          <input type="checkbox" v-model="popupSettingsStore.settings.popupShowSolarTerm" @change="savePopupSettings" class="toggle-input" />
+          <input type="checkbox" :checked="popupSettingsStore.settings.popupShowSolarTerm" @change="handlePopupToggle('popupShowSolarTerm', ($event.target as HTMLInputElement).checked)" class="toggle-input" />
           <span class="toggle-slider"></span>
         </label>
       </div>
@@ -207,7 +207,7 @@
           <span class="item-desc">悬浮挂件日历中突出显示国家调休放假假标</span>
         </div>
         <label class="toggle-wrapper">
-          <input type="checkbox" v-model="popupSettingsStore.settings.popupShowHoliday" @change="savePopupSettings" class="toggle-input" />
+          <input type="checkbox" :checked="popupSettingsStore.settings.popupShowHoliday" @change="handlePopupToggle('popupShowHoliday', ($event.target as HTMLInputElement).checked)" class="toggle-input" />
           <span class="toggle-slider"></span>
         </label>
       </div>
@@ -218,7 +218,7 @@
           <span class="item-desc">在悬浮挂件的日期详情下方平铺当日的事件安排</span>
         </div>
         <label class="toggle-wrapper">
-          <input type="checkbox" v-model="popupSettingsStore.settings.popupShowEvents" @change="savePopupSettings" class="toggle-input" />
+          <input type="checkbox" :checked="popupSettingsStore.settings.popupShowEvents" @change="handlePopupToggle('popupShowEvents', ($event.target as HTMLInputElement).checked)" class="toggle-input" />
           <span class="toggle-slider"></span>
         </label>
       </div>
@@ -229,9 +229,40 @@
           <span class="item-desc">在挂件下方的小月历格子中紧凑刻写农历日期</span>
         </div>
         <label class="toggle-wrapper">
-          <input type="checkbox" v-model="popupSettingsStore.settings.popupCalendarShowLunar" @change="savePopupSettings" class="toggle-input" />
+          <input type="checkbox" :checked="popupSettingsStore.settings.popupCalendarShowLunar" @change="handlePopupToggle('popupCalendarShowLunar', ($event.target as HTMLInputElement).checked)" class="toggle-input" />
           <span class="toggle-slider"></span>
         </label>
+      </div>
+
+      <div class="setting-item">
+        <div class="item-info">
+          <span class="item-label">窗口尺寸</span>
+          <span class="item-desc">精简悬浮挂件的窗口尺寸档位，保存后实时生效</span>
+        </div>
+        <div class="item-control">
+          <select
+            :value="popupSettingsStore.settings.popupWindowSize || 'medium'"
+            @change="handlePopupWindowSizeChange"
+            class="fluent-select"
+            data-testid="popup-window-size-select"
+          >
+            <option value="small">紧凑模式</option>
+            <option value="medium">默认大小</option>
+            <option value="large">宽松视口</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="setting-item">
+        <div class="item-info">
+          <span class="item-label">恢复默认设置</span>
+          <span class="item-desc">将精简面板所有开关与窗口尺寸恢复为默认值并同步到打开的挂件</span>
+        </div>
+        <div class="item-control">
+          <button type="button" class="fluent-button reset-popup-btn" data-testid="reset-popup-settings-btn" @click="handleResetPopupSettings">
+            恢复默认设置
+          </button>
+        </div>
       </div>
     </div>
   </div>
@@ -241,6 +272,7 @@
 import { computed } from 'vue'
 import { useSettingsStore } from '../../stores/settings'
 import { usePopupSettingsStore } from '../../stores/popupSettings'
+import type { PopupSettings, PopupWindowSize } from '../../types'
 
 // ==================== Stores ====================
 const settingsStore = useSettingsStore()
@@ -257,10 +289,19 @@ function saveSettings(): void {
 }
 
 /**
- * 保存精简悬浮窗设置
+ * 更新精简面板布尔开关（走 updatePopupSettings 以触发持久化与跨窗口广播）
  */
-function savePopupSettings() {
-  popupSettingsStore.savePopupSettings()
+function handlePopupToggle(key: keyof Omit<PopupSettings, 'popupWindowSize'>, value: boolean): void {
+  void popupSettingsStore.updatePopupSettings({ [key]: value })
+}
+
+function handlePopupWindowSizeChange(event: Event): void {
+  const select = event.target as HTMLSelectElement
+  void popupSettingsStore.updatePopupSettings({ popupWindowSize: select.value as PopupWindowSize })
+}
+
+async function handleResetPopupSettings(): Promise<void> {
+  await popupSettingsStore.resetPopupSettings()
 }
 
 /**

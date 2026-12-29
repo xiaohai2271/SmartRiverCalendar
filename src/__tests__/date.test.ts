@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import {
   formatDate,
   formatTime,
@@ -235,8 +235,15 @@ describe('日期工具函数', () => {
     })
 
     it('应该返回未来的时间', () => {
-      const future = Date.now() + 86400000 // 1天后
-      expect(formatRelativeTime(future)).toBe('1天后')
+      // 固定当前时间，避免两次 Date.now() 调用之间毫秒偏移导致 floor 成 23 小时
+      const fixedNow = Date.now()
+      const spy = vi.spyOn(Date, 'now').mockReturnValue(fixedNow)
+      try {
+        const future = fixedNow + 86400000 // 1天后
+        expect(formatRelativeTime(future)).toBe('1天后')
+      } finally {
+        spy.mockRestore()
+      }
     })
   })
 

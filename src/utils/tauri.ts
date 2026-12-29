@@ -496,15 +496,6 @@ export async function invokeConnectCalDAV(serverUrl: string, username: string, p
   return safeInvokeWithResult('connect_caldav', { serverUrl, username, password })
 }
 
-// 外部日历同步
-export async function invokeSyncCalendar(accountId: string) {
-  return safeInvoke<any>('sync_now', { accountId })
-}
-
-export async function invokeSyncAllCalendars() {
-  return safeInvoke<any>('sync_all')
-}
-
 // 获取外部日历列表
 export async function invokeGetExternalCalendars(account: any) {
   console.log('[invokeGetExternalCalendars] account:', account)
@@ -527,24 +518,26 @@ export async function invokeGetAllAccounts() {
   return invokeGetAllDbAccounts()
 }
 
-// 删除外部账号
-export async function invokeDeleteAccount(accountId: string) {
-  return safeInvoke<void>('delete_account', { accountId })
-}
-
-// 获取同步状态
-export async function invokeGetSyncStatus(accountId: string) {
-  return safeInvoke<any>('get_sync_status', { accountId })
-}
-
-// 设置同步间隔
-export async function invokeSetSyncInterval(minutes: number) {
-  return safeInvoke<void>('set_sync_interval', { minutes })
+// 删除外部账号（对应后端真实命令 delete_db_account）
+export async function invokeDeleteAccount(accountId: string | number) {
+  const numericId = typeof accountId === 'number' ? accountId : Number(accountId)
+  if (accountId === '' || !Number.isInteger(numericId) || numericId <= 0) {
+    throw new Error(`无效的账号 ID：${accountId}`)
+  }
+  return safeInvoke<void>('delete_db_account', { id: numericId })
 }
 
 // ==================== 时钟点击检测相关 ====================
 
-/// 启用时钟点击检测
+/// 时钟替换功能的结构化状态（与 Rust ClockHookStatus camelCase 对应）
+export interface ClockHookStatusInfo {
+  enabled: boolean
+  available: boolean
+  method: string
+  clockCount: number
+}
+
+/// 启用时钟点击检测（兼容旧接口，返回检测方式名称）
 export async function enableClockHook(): Promise<string> {
   return await safeInvoke<string>('enable_clock_hook') ?? ''
 }
@@ -554,7 +547,31 @@ export async function disableClockHook(): Promise<void> {
   await safeInvoke('disable_clock_hook')
 }
 
-/// 设置是否阻止系统日历弹窗
+/// 设置主开关「点击系统时钟打开日历面板（替代系统日历）」
+/// 使用原生 invoke 抛出真实错误（不被 safeInvoke 吞掉），供设置页失败回滚
+export async function setClockHookEnabled(enabled: boolean): Promise<ClockHookStatusInfo> {
+  if (!isTauri()) {
+    return { enabled: false, available: false, method: '', clockCount: 0 }
+  }
+  const { invoke } = await import('@tauri-apps/api/core')
+  return await invoke<ClockHookStatusInfo>('set_clock_hook_enabled', { enabled })
+}
+
+/// 查询当前时钟替换状态（非 Tauri 环境返回未启用）
+export async function getClockHookStatusInfo(): Promise<ClockHookStatusInfo> {
+  if (!isTauri()) {
+    return { enabled: false, available: false, method: '', clockCount: 0 }
+  }
+  const { invoke } = await import('@tauri-apps/api/core')
+  return await invoke<ClockHookStatusInfo>('get_clock_hook_status_info')
+}
+
+/// 同步当前小面板逻辑宽高给 Rust 控制器（用于物理像素定位换算）
+export async function syncPopupLogicalSize(width: number, height: number): Promise<void> {
+  await safeInvoke('sync_popup_logical_size', { width, height })
+}
+
+/// 设置是否阻止系统日历弹窗（兼容保留：替换开启时后端强制拦截）
 export async function setClockHookBlockPopup(block: boolean): Promise<void> {
   await safeInvoke('set_clock_hook_block_popup', { block })
 }

@@ -22,26 +22,23 @@
       <h3>系统集成</h3>
       <div class="setting-item">
         <label>窗口大小</label>
-        <select v-model="popupSettingsStore.settings.popupWindowSize" @change="handleWindowSizeChange">
+        <select :value="popupSettingsStore.settings.popupWindowSize" @change="handleWindowSizeChange">
           <option value="small">紧凑</option>
           <option value="medium">默认</option>
           <option value="large">宽松</option>
         </select>
       </div>
       <div class="setting-item">
-        <label>点击系统时钟唤醒窗口</label>
-        <input type="checkbox" v-model="settings.clockHookEnabled" @change="handleClockHookChange" />
+        <label title="开启后左键点击任务栏时钟弹出小河日历小面板；关闭或退出即刻恢复系统默认">点击系统时钟打开日历面板（替代系统日历）</label>
+        <input type="checkbox" v-model="settings.clockHookEnabled" :disabled="isClockHookSwitching" data-testid="clock-hook-toggle" @change="handleClockHookChange" />
       </div>
       <div v-if="settings.clockHookEnabled" class="setting-subsection">
         <div class="setting-item">
-          <label>阻止系统日历弹窗</label>
-          <input type="checkbox" v-model="settings.clockHookBlockPopup" @change="handleClockHookBlockPopupChange" />
-        </div>
-        <div class="setting-item">
-          <label>当前检测方式</label>
+          <label>当前替换状态</label>
           <span class="status-value">{{ clockHookDetectionMethod }}</span>
         </div>
       </div>
+      <p v-if="clockHookError" class="status-value" style="color: #c42b1c">{{ clockHookError }}</p>
     </div>
 
     <!-- 网络代理 -->
@@ -138,13 +135,10 @@ import {
   setAutostart,
   getAutostartEnabled,
   isTauri,
-  enableClockHook,
-  disableClockHook,
-  setClockHookBlockPopup,
-  getClockHookStatus,
+  setClockHookEnabled,
+  getClockHookStatusInfo,
 } from '../../utils/tauri'
 import { setPopupWindowSize } from '../../composables/useCalendarPopup'
-import { broadcastSettingsChange } from '../../utils/broadcast'
 import type { PopupWindowSize } from '../../types'
 
 // ==================== Store ====================
@@ -155,6 +149,8 @@ const settings = computed(() => settingsStore.settings)
 // ==================== State ====================
 // 时钟点击检测状态
 const clockHookDetectionMethod = ref('未启用')
+const clockHookError = ref('')
+const isClockHookSwitching = ref(false)
 // 代理测试状态
 const isTestingProxy = ref(false)
 interface ProxyTestResult {
@@ -168,25 +164,44 @@ const proxyTestUrl = ref('https://www.baidu.com')
 
 // ==================== Lifecycle ====================
 // 初始化自启动状态
+let unlistenDetection: (() => void) | null = null
+
+onUnmounted(() => {
+  if (unlistenDetection) {
+    unlistenDetection()
+    unlistenDetection = null
+  }
+})
+
 onMounted(async () => {
   if (isTauri()) {
+    try {
+      unlistenDetection = await listen<unknown>('clock-hook-detection-changed', (event) => {
+        if (!settings.value.clockHookEnabled) return
+        const p = event.payload
+        if (typeof p === 'string' && p) {
+          clockHookDetectionMethod.value = p
+        } else if (p && typeof p === 'object') {
+          const info = p as { method?: string }
+          clockHookDetectionMethod.value = info.method || '正在定位系统时钟…'
+        }
+      })
+    } catch {
+      unlistenDetection = null
+    }
+
     const enabled = await getAutostartEnabled()
     settingsStore.updateSettings({ autoStart: enabled })
 
     // 查询时钟点击检测状态
-    if (settings.value.clockHookEnabled) {
-      clockHookDetectionMethod.value = await getClockHookStatus()
+    try {
+      const status = await getClockHookStatusInfo()
+      clockHookDetectionMethod.value = status.enabled
+        ? (status.method || '已启用，正在定位系统时钟…')
+        : '未启用'
+    } catch {
+      clockHookDetectionMethod.value = '未启用'
     }
-
-    // 监听检测方式变化事件
-    const unlistenDetection = await listen<string>('clock-hook-detection-changed', (event) => {
-      if (event.payload) {
-        clockHookDetectionMethod.value = event.payload
-      }
-    })
-    onUnmounted(() => {
-      unlistenDetection()
-    })
   }
 })
 
@@ -219,15 +234,12 @@ async function handleWindowSizeChange(event: Event): Promise<void> {
   const select = event.target as HTMLSelectElement
   const newSize = select.value as PopupWindowSize
 
-  // 保存到 localStorage (v-model 已经更新了 settings)
-  popupSettingsStore.savePopupSettings()
-
-  // 广播变更通知精简窗口
-  broadcastSettingsChange('popupWindowSize', newSize)
+  // 统一走带广播的更新方法（含持久化与跨窗口实时同步）
+  await popupSettingsStore.updatePopupSettings({ popupWindowSize: newSize })
 
   // 直接调用窗口调整函数，使弹出窗口实时生效
   try {
-    await setPopupWindowSize(newSize)
+    await setPopupWindowSize(newSize, { reposition: false, onlyIfChanged: true })
   } catch (error) {
     console.error('[Settings] 设置窗口大小失败:', error)
   }
@@ -237,31 +249,37 @@ async function handleWindowSizeChange(event: Event): Promise<void> {
  * 处理时钟点击检测开关变化
  */
 async function handleClockHookChange(): Promise<void> {
-  saveSettings()
-  if (isTauri()) {
-    if (settings.value.clockHookEnabled) {
-      try {
-        const method = await enableClockHook()
-        clockHookDetectionMethod.value = method || '等待中'
-      } catch (e) {
-        // 启用失败，恢复设置
-        settingsStore.updateSettings({ clockHookEnabled: false })
-        clockHookDetectionMethod.value = '未启用'
-      }
-    } else {
-      await disableClockHook()
-      clockHookDetectionMethod.value = '未启用'
-    }
+  const targetEnabled = settings.value.clockHookEnabled
+  clockHookError.value = ''
+  if (!isTauri()) {
+    await settingsStore.saveSettings()
+    return
   }
-}
 
-/**
- * 处理阻止系统弹窗开关变化
- */
-async function handleClockHookBlockPopupChange(): Promise<void> {
-  saveSettings()
-  if (isTauri()) {
-    await setClockHookBlockPopup(settings.value.clockHookBlockPopup)
+  isClockHookSwitching.value = true
+  try {
+    settingsStore.updateSettings({ clockHookEnabled: targetEnabled })
+    await settingsStore.saveSettingsStrict()
+    const status = await setClockHookEnabled(targetEnabled)
+    clockHookDetectionMethod.value = status.enabled
+      ? (status.method || '已启用，正在定位系统时钟…')
+      : '未启用'
+  } catch (e) {
+    settingsStore.updateSettings({ clockHookEnabled: !targetEnabled })
+    try { await settingsStore.saveSettingsStrict() } catch { /* ignore */ }
+    try {
+      const realStatus = await getClockHookStatusInfo()
+      settingsStore.updateSettings({ clockHookEnabled: realStatus.enabled })
+      clockHookDetectionMethod.value = realStatus.enabled
+        ? (realStatus.method || '已启用，正在定位系统时钟…')
+        : '未启用'
+    } catch {
+      clockHookDetectionMethod.value = settings.value.clockHookEnabled ? '已启用' : '未启用'
+    }
+    clockHookError.value = `操作失败：${e instanceof Error ? e.message : String(e)}`
+    console.error('[Settings] 切换系统时钟替换开关失败:', e)
+  } finally {
+    isClockHookSwitching.value = false
   }
 }
 

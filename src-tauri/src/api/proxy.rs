@@ -2,7 +2,7 @@
 // 支持运行时切换 API 接口地址和平台地址
 
 use async_trait::async_trait;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::api::{
     ApiConfig, CalendarApi,
@@ -21,6 +21,8 @@ pub struct ProxyApiClient {
     inner: RwLock<Arc<dyn CalendarApi>>,
     /// 当前 API 配置
     config: RwLock<ApiConfig>,
+    /// 刷新 Token 持久化回调（切换 API 配置后仍然保留）
+    persist_callback: Mutex<Option<Arc<dyn Fn(&crate::api::http_client::TokenInfo) -> Result<(), String> + Send + Sync>>>,
 }
 
 impl ProxyApiClient {
@@ -30,7 +32,25 @@ impl ProxyApiClient {
         Self {
             inner: RwLock::new(Arc::from(client) as Arc<dyn CalendarApi>),
             config: RwLock::new(config),
+            persist_callback: Mutex::new(None),
         }
+    }
+
+    /// 设置 Token 持久化回调（作用于当前及后续切换后的内部 RealApiClient）
+    pub fn set_token_persist_callback<F>(&self, callback: F)
+    where
+        F: Fn(&crate::api::http_client::TokenInfo) -> Result<(), String> + Send + Sync + 'static,
+    {
+        let cb: Arc<dyn Fn(&crate::api::http_client::TokenInfo) -> Result<(), String> + Send + Sync> =
+            Arc::new(callback);
+        {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(real_client) = inner.as_ref().as_any().downcast_ref::<RealApiClient>() {
+                let cb_clone = cb.clone();
+                real_client.set_token_persist_callback(move |t| cb_clone(t));
+            }
+        }
+        *self.persist_callback.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
     }
 
     /// 获取当前 API 配置
@@ -96,8 +116,12 @@ impl ProxyApiClient {
             real_client.clear_auth_token().await;
         }
 
-        // 创建新客户端
-        let new_client = Arc::from(create_client(&new_config)) as Arc<dyn CalendarApi>;
+        // 创建新客户端并继承持久化回调
+        let real_new = create_client(&new_config);
+        if let Some(cb) = self.persist_callback.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            real_new.set_token_persist_callback(move |t| cb(t));
+        }
+        let new_client = Arc::new(real_new) as Arc<dyn CalendarApi>;
 
         // 替换内部指针和配置
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = new_client;
@@ -106,8 +130,8 @@ impl ProxyApiClient {
 }
 
 /// 根据 ApiConfig 创建 API 客户端（始终为 RealApiClient）
-fn create_client(config: &ApiConfig) -> Box<dyn CalendarApi> {
-    Box::new(RealApiClient::new(config.api_url.clone()))
+fn create_client(config: &ApiConfig) -> RealApiClient {
+    RealApiClient::new(config.api_url.clone())
 }
 
 #[async_trait]
@@ -133,6 +157,11 @@ impl CalendarApi for ProxyApiClient {
     async fn github_oauth(&self, code: &str, state: &str) -> ApiResult<AuthResponse> {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner()).clone();
         inner.github_oauth(code, state).await
+    }
+
+    async fn oauth_exchange(&self, user_id: &str, secret: &str) -> ApiResult<AuthResponse> {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner()).clone();
+        inner.oauth_exchange(user_id, secret).await
     }
 
     async fn refresh_token(&self, refresh_token: &str) -> ApiResult<RefreshTokenResponse> {

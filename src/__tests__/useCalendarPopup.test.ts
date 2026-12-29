@@ -235,27 +235,22 @@ describe('useWindowToggle 事件处理', () => {
     vi.useRealTimers()
   })
 
-  it('ClockArea 事件触发弹出窗口切换', async () => {
-    // 设置模拟返回值
+  it('ClockArea 事件不在前端二次切换（由 Rust popup_controller 直接驱动，防止关了又弹）', async () => {
     const mockWindow = createMockPopupWindow()
     mockGetByLabel.mockResolvedValue(mockWindow)
 
-    // 模拟事件回调 - 支持多个事件监听
     const eventCallbacks = new Map<string, (event: { payload: unknown }) => Promise<void>>()
     mockListen.mockImplementation(async (eventName: string, callback: (e: { payload: unknown }) => Promise<void>) => {
       eventCallbacks.set(eventName, callback)
       return () => {}
     })
 
-    // 初始化监听器
     const { initWindowToggleListener } = await import('../composables/useWindowToggle')
     await initWindowToggleListener()
 
-    // 获取 window-toggle-request 的回调
     const toggleCallback = eventCallbacks.get('window-toggle-request')
     expect(toggleCallback).toBeDefined()
 
-    // 触发 ClockArea 事件
     await toggleCallback!({
       payload: {
         source: 'ClockArea',
@@ -263,12 +258,28 @@ describe('useWindowToggle 事件处理', () => {
         clockRect: { left: 100, top: 200, right: 300, bottom: 250 },
       },
     })
+    await vi.advanceTimersByTimeAsync(500)
 
-    // 等待防抖延迟
-    await vi.advanceTimersByTimeAsync(300)
+    expect(mockShow).not.toHaveBeenCalled()
+    expect(mockHide).not.toHaveBeenCalled()
+  })
 
-    // 验证弹出窗口被显示
-    expect(mockShow).toHaveBeenCalled()
+  it('popup-toggle-request 优先调用 Rust 原生命令 toggle_calendar_popup_native', async () => {
+    const mockInvokeFn = vi.fn().mockResolvedValue(undefined)
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke: mockInvokeFn }))
+    const eventCallbacks = new Map<string, (event: { payload: unknown }) => Promise<void>>()
+    mockListen.mockImplementation(async (eventName: string, callback: (e: { payload: unknown }) => Promise<void>) => {
+      eventCallbacks.set(eventName, callback)
+      return () => {}
+    })
+
+    const { initWindowToggleListener } = await import('../composables/useWindowToggle')
+    await initWindowToggleListener()
+    const cb = eventCallbacks.get('popup-toggle-request')
+    expect(cb).toBeDefined()
+    await cb!({ payload: { source: 'TrayMenu' } })
+    expect(mockInvokeFn).toHaveBeenCalledWith('toggle_calendar_popup_native')
+    vi.doUnmock('@tauri-apps/api/core')
   })
 
   it('TrayIcon 事件触发主窗口切换', async () => {
@@ -325,7 +336,7 @@ describe('useWindowToggle 事件处理', () => {
     vi.doUnmock('@tauri-apps/api/event')
   })
 
-  it('参数正确传递给弹出窗口控制逻辑', async () => {
+  it('副屏参数兼容字段正确传递给弹出窗口控制逻辑（手动 show 入口）', async () => {
     const mockWindow = createMockPopupWindow()
 
     // 由于上一个测试使用了 vi.resetModules()，需要重新设置全局 mock
@@ -408,21 +419,13 @@ describe('useWindowToggle 事件处理', () => {
     const toggleCallback = eventCallbacks.get('window-toggle-request')
     expect(toggleCallback).toBeDefined()
 
-    // 触发带参数的 ClockArea 事件
-    await toggleCallback!({
-      payload: {
-        source: 'ClockArea',
-        monitorType: 'Secondary',
-        clockRect: { left: 1920, top: 0, right: 2120, bottom: 50 },
-      },
-    })
+    // 直接调用带副屏 clockRect 的 showCalendarPopup（ClockArea 事件已由 Rust 接管不再触发前端切换）
+    const { showCalendarPopup } = await import('../composables/useCalendarPopup')
+    await showCalendarPopup('Secondary', { left: 1920, top: 0, right: 2120, bottom: 50 })
 
-    // 等待防抖延迟
-    await vi.advanceTimersByTimeAsync(300)
-
-    // 验证参数传递
     expect(await isPopupVisible()).toBe(true)
     expect(mockShow).toHaveBeenCalled()
+    void toggleCallback
   })
 })
 

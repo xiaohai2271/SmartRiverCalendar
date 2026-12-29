@@ -59,9 +59,9 @@ description: SmartRiverCalendar项目核心业务流程文档。当需要了解�
 - **迁移范围**: 日历、事件、待办、账号、同步状态
 - **详细文档**: 参考 [references/data-layer-migration.md](references/data-layer-migration.md)
 
-### 10. 系统时钟点击唤醒
-- **功能**: 点击 Windows 系统时钟区域唤出/隐藏主窗口，支持多屏、阻止系统弹窗
-- **涉及组件**: WH_MOUSE_LL 钩子、UI Automation、时钟区域缓存更新器
+### 10. 系统时钟替换日历面板
+- **功能**: 点击 Windows 系统时钟弹出小河日历小面板（替代系统日历面板），设置开关即时生效，软件退出或关闭后无残留还原
+- **涉及组件**: 独立消息线程 WH_MOUSE_LL 钩子（成对吞 DOWN/UP）、Win10 TrayClockWClass HWND + Win11 任务栏局部 UIA 时钟精确查找、flyout_guard 短时兜底守卫、Rust 主线程 popup_controller 显隐状态机
 - **详细文档**: 参考 [references/clock-hook-integration.md](references/clock-hook-integration.md)
 
 ### 11. 月视图事件显示模式

@@ -2,6 +2,8 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import type { PopupSettings, PopupWindowSize } from '../types'
 import { broadcastSettingsChange } from '../utils/broadcast'
+import { syncPopupLogicalSize } from '../utils/tauri'
+import { POPUP_WINDOW_SIZES } from '../types'
 import { usePlatform } from '@/platform/provider'
 
 // 弹出面板默认设置
@@ -28,6 +30,10 @@ export const usePopupSettingsStore = defineStore('popupSettings', () => {
       const loaded = await settingsRepo.loadPopupSettings()
       settings.value = { ...DEFAULT_POPUP_SETTINGS, ...loaded }
       console.log('[PopupSettings] 已加载设置:', settings.value)
+      // 将当前尺寸档位逻辑宽高同步给 Rust 小面板控制器（时钟点击定位直接使用物理尺寸）
+      const sizeKey = settings.value.popupWindowSize || 'medium'
+      const dims = POPUP_WINDOW_SIZES[sizeKey] || POPUP_WINDOW_SIZES.medium
+      void syncPopupLogicalSize(dims.width, dims.height)
     } catch (error) {
       console.error('[PopupSettings] 加载设置失败:', error)
     }
@@ -62,6 +68,11 @@ export const usePopupSettingsStore = defineStore('popupSettings', () => {
         broadcastSettingsChange(key, newValue)
       }
     }
+    if (updates.popupWindowSize) {
+      const sizeKey = settings.value.popupWindowSize || 'medium'
+      const dims = POPUP_WINDOW_SIZES[sizeKey] || POPUP_WINDOW_SIZES.medium
+      void syncPopupLogicalSize(dims.width, dims.height)
+    }
 
     console.log('[PopupSettings] 设置已更新:', updates)
   }
@@ -70,8 +81,16 @@ export const usePopupSettingsStore = defineStore('popupSettings', () => {
    * 重置设置为默认值
    */
   async function resetPopupSettings(): Promise<void> {
+    const oldValues = { ...settings.value }
     settings.value = { ...DEFAULT_POPUP_SETTINGS }
     await savePopupSettings()
+    // 广播与旧值不同的设置项，保证弹窗实时恢复默认
+    for (const key of Object.keys(DEFAULT_POPUP_SETTINGS) as (keyof PopupSettings)[]) {
+      const newValue = DEFAULT_POPUP_SETTINGS[key]
+      if (newValue !== undefined && newValue !== oldValues[key]) {
+        broadcastSettingsChange(key, newValue)
+      }
+    }
     console.log('[PopupSettings] 设置已重置为默认值')
   }
 

@@ -76,6 +76,216 @@ fn json_bool(data: &serde_json::Value, key: &str) -> Option<bool> {
     data.get(key).and_then(|v| v.as_bool())
 }
 
+/// 将优先级统一转为服务端字符串（low/medium/high），兼容数字或字符串输入
+fn normalize_priority_str(value: Option<&serde_json::Value>) -> String {
+    match value {
+        Some(serde_json::Value::String(s)) if ["low", "medium", "high"].contains(&s.as_str()) => s.clone(),
+        Some(serde_json::Value::Number(n)) => match n.as_i64().unwrap_or(1) {
+            0 => "low".to_string(),
+            2 => "high".to_string(),
+            _ => "medium".to_string(),
+        },
+        _ => "medium".to_string(),
+    }
+}
+
+/// 根据远端 num_id / client_id 查找本地行主键 id（兼容本地自增 ID 与服务端 num_id 不一致）
+fn find_local_id_by_remote(tx: &rusqlite::Transaction, table: &str, server_id: i64, client_id: Option<&str>) -> Option<i64> {
+    let sid = server_id.to_string();
+    let by_ext: Option<i64> = tx.query_row(
+        &format!("SELECT id FROM {} WHERE external_id = ?1 AND deleted_at IS NULL LIMIT 1", table),
+        rusqlite::params![sid],
+        |row| row.get(0),
+    ).ok();
+    if by_ext.is_some() {
+        return by_ext;
+    }
+    if let Some(cid) = client_id {
+        if let Ok(n) = cid.parse::<i64>() {
+            let by_cid: Option<i64> = tx.query_row(
+                &format!("SELECT id FROM {} WHERE id = ?1 AND deleted_at IS NULL LIMIT 1", table),
+                rusqlite::params![n],
+                |row| row.get(0),
+            ).ok();
+            if by_cid.is_some() {
+                return by_cid;
+            }
+        }
+    }
+    tx.query_row(
+        &format!("SELECT id FROM {} WHERE id = ?1 AND deleted_at IS NULL LIMIT 1", table),
+        rusqlite::params![server_id],
+        |row| row.get(0),
+    ).ok()
+}
+
+/// 查询本地记录的 external_id（远端服务端 num_id）
+fn lookup_remote_num_id(db: &DatabaseConnection, table: &str, local_id: i64) -> Option<i64> {
+    db.execute(|conn| {
+        conn.query_row(
+            &format!("SELECT external_id FROM {} WHERE id = ?1", table),
+            rusqlite::params![local_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+    })
+    .ok()
+    .flatten()
+    .and_then(|s| s.parse::<i64>().ok())
+}
+
+/// 查询本地记录的 external_id 原始字符串（用于上传时透传远端标识）
+fn lookup_external_id_str(db: &DatabaseConnection, table: &str, local_id: i64) -> Option<String> {
+    db.execute(|conn| {
+        conn.query_row(
+            &format!("SELECT external_id FROM {} WHERE id = ?1", table),
+            rusqlite::params![local_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+    })
+    .ok()
+    .flatten()
+    .filter(|s| !s.is_empty())
+}
+
+/// 将本地 calendar_id 映射为服务端日历 num_id（本地日历若已同步过则取其 external_id）
+fn resolve_remote_calendar_id(db: &DatabaseConnection, local_cal_id: i64) -> i64 {
+    lookup_remote_num_id(db, "calendars", local_cal_id).unwrap_or(local_cal_id)
+}
+
+/// 根据未同步变更列表构建批量上传内容（供 build_upload_request 与 batch_sync 共用）
+fn build_batch_changes_from_entries(
+    db: &DatabaseConnection,
+    local_changes: &[SyncLogEntry],
+) -> (BatchChanges, Vec<i64>) {
+    let mut calendar_created: Vec<CalendarSyncItem> = vec![];
+    let mut calendar_updated: Vec<CalendarSyncItem> = vec![];
+    let mut calendar_deleted: Vec<i64> = vec![];
+    let mut event_created: Vec<EventSyncItem> = vec![];
+    let mut event_updated: Vec<EventSyncItem> = vec![];
+    let mut event_deleted: Vec<i64> = vec![];
+    let mut todo_created: Vec<TodoSyncItem> = vec![];
+    let mut todo_updated: Vec<TodoSyncItem> = vec![];
+    let mut todo_deleted: Vec<i64> = vec![];
+
+    for entry in local_changes {
+        let payload: serde_json::Value =
+            serde_json::from_str(&entry.payload).unwrap_or(serde_json::Value::Null);
+
+        match entry.entity_type.as_str() {
+            "calendar" => {
+                let local_id = if entry.entity_id > 0 { entry.entity_id } else { json_i64(&payload, "id").unwrap_or(0) };
+                let remote_cal_id = lookup_remote_num_id(db, "calendars", local_id);
+                let ext_id_str = lookup_external_id_str(db, "calendars", local_id)
+                    .or_else(|| json_str(&payload, "external_id").map(|s| s.to_string()));
+                let item = CalendarSyncItem {
+                    id: remote_cal_id.unwrap_or(local_id),
+                    name: json_str(&payload, "name").unwrap_or("").to_string(),
+                    color: json_str(&payload, "color").unwrap_or("#000000").to_string(),
+                    r#type: json_str(&payload, "type").unwrap_or("local").to_string(),
+                    account_id: json_i64(&payload, "account_id"),
+                    visible: json_bool(&payload, "visible").unwrap_or(true),
+                    sync_enabled: json_bool(&payload, "sync_enabled").unwrap_or(false),
+                    updated_at: entry.created_at,
+                    client_id: Some(local_id.to_string()),
+                    external_id: ext_id_str,
+                };
+                match entry.action.as_str() {
+                    "create" => calendar_created.push(item),
+                    "update" => calendar_updated.push(item),
+                    "delete" => {
+                        if let Some(rid) = remote_cal_id {
+                            calendar_deleted.push(rid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "event" => {
+                let local_id = if entry.entity_id > 0 { entry.entity_id } else { json_i64(&payload, "id").unwrap_or(0) };
+                let remote_id = lookup_remote_num_id(db, "events", local_id);
+                let item = EventSyncItem {
+                    id: remote_id.unwrap_or(local_id),
+                    title: json_str(&payload, "title").unwrap_or("").to_string(),
+                    description: json_str(&payload, "description").map(|s| s.to_string()),
+                    start_time: json_i64(&payload, "start_time").unwrap_or(0),
+                    end_time: json_i64(&payload, "end_time").unwrap_or(0),
+                    all_day: json_bool(&payload, "all_day").unwrap_or(false),
+                    calendar_id: resolve_remote_calendar_id(db, json_i64(&payload, "calendar_id").unwrap_or(0)),
+                    timezone: json_str(&payload, "timezone").unwrap_or("Asia/Shanghai").to_string(),
+                    color: json_str(&payload, "color").map(|s| s.to_string()),
+                    reminder: json_i64(&payload, "reminder").map(|v| v as i32),
+                    location: json_str(&payload, "location").map(|s| s.to_string()),
+                    updated_at: entry.created_at,
+                    client_id: Some(local_id.to_string()),
+                    repeat_rule: json_str(&payload, "repeat_rule").map(|s| s.to_string()),
+                    external_id: lookup_external_id_str(db, "events", local_id)
+                        .or_else(|| json_str(&payload, "external_id").map(|s| s.to_string())),
+                };
+                match entry.action.as_str() {
+                    "create" => event_created.push(item),
+                    "update" => event_updated.push(item),
+                    "delete" => {
+                        if let Some(rid) = remote_id {
+                            event_deleted.push(rid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "todo" => {
+                let local_id = if entry.entity_id > 0 { entry.entity_id } else { json_i64(&payload, "id").unwrap_or(0) };
+                let remote_id = lookup_remote_num_id(db, "todos", local_id);
+                let item = TodoSyncItem {
+                    id: remote_id.unwrap_or(local_id),
+                    title: json_str(&payload, "title").unwrap_or("").to_string(),
+                    description: json_str(&payload, "description").map(|s| s.to_string()),
+                    due_date: json_i64(&payload, "due_date"),
+                    completed: json_bool(&payload, "completed").unwrap_or(false),
+                    priority: normalize_priority_str(payload.get("priority")),
+                    calendar_id: resolve_remote_calendar_id(db, json_i64(&payload, "calendar_id").unwrap_or(0)),
+                    updated_at: entry.created_at,
+                    client_id: Some(local_id.to_string()),
+                    external_id: lookup_external_id_str(db, "todos", local_id)
+                        .or_else(|| json_str(&payload, "external_id").map(|s| s.to_string())),
+                };
+                match entry.action.as_str() {
+                    "create" => todo_created.push(item),
+                    "update" => todo_updated.push(item),
+                    "delete" => {
+                        if let Some(rid) = remote_id {
+                            todo_deleted.push(rid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {
+                log::warn!("未知实体类型: {}", entry.entity_type);
+            }
+        }
+    }
+
+    let changes = BatchChanges {
+        calendars: EntityChanges {
+            created: calendar_created,
+            updated: calendar_updated,
+            deleted: calendar_deleted,
+        },
+        events: EntityChanges {
+            created: event_created,
+            updated: event_updated,
+            deleted: event_deleted,
+        },
+        todos: EntityChanges {
+            created: todo_created,
+            updated: todo_updated,
+            deleted: todo_deleted,
+        },
+    };
+    let ids: Vec<i64> = local_changes.iter().map(|c| c.id).collect();
+    (changes, ids)
+}
+
 /// 同步执行器
 ///
 /// 负责执行完整的同步流程：
@@ -129,112 +339,10 @@ impl<'a> SyncExecutor<'a> {
         local_changes: &[SyncLogEntry],
         last_sync_at: Option<i64>,
     ) -> SyncUploadRequest {
-        let mut calendar_created: Vec<CalendarSyncItem> = vec![];
-        let mut calendar_updated: Vec<CalendarSyncItem> = vec![];
-        let mut calendar_deleted: Vec<i64> = vec![];
-        let mut event_created: Vec<EventSyncItem> = vec![];
-        let mut event_updated: Vec<EventSyncItem> = vec![];
-        let mut event_deleted: Vec<i64> = vec![];
-        let mut todo_created: Vec<TodoSyncItem> = vec![];
-        let mut todo_updated: Vec<TodoSyncItem> = vec![];
-        let mut todo_deleted: Vec<i64> = vec![];
-
-        for entry in local_changes {
-            let payload: serde_json::Value =
-                serde_json::from_str(&entry.payload).unwrap_or(serde_json::Value::Null);
-
-            match entry.entity_type.as_str() {
-                "calendar" => {
-                    let item = CalendarSyncItem {
-                        id: json_i64(&payload, "id").unwrap_or(0),
-                        name: json_str(&payload, "name").unwrap_or("").to_string(),
-                        color: json_str(&payload, "color").unwrap_or("#000000").to_string(),
-                        r#type: json_str(&payload, "type").unwrap_or("local").to_string(),
-                        account_id: json_i64(&payload, "account_id"),
-                        visible: json_bool(&payload, "visible").unwrap_or(true),
-                        sync_enabled: json_bool(&payload, "sync_enabled").unwrap_or(false),
-                        updated_at: entry.created_at,
-                    };
-                    match entry.action.as_str() {
-                        "create" => calendar_created.push(item),
-                        "update" => calendar_updated.push(item),
-                        "delete" => calendar_deleted.push(item.id),
-                        _ => {}
-                    }
-                }
-                "event" => {
-                    let item = EventSyncItem {
-                        id: json_i64(&payload, "id").unwrap_or(0),
-                        title: json_str(&payload, "title").unwrap_or("").to_string(),
-                        description: json_str(&payload, "description").map(|s| s.to_string()),
-                        start_time: json_i64(&payload, "start_time").unwrap_or(0),
-                        end_time: json_i64(&payload, "end_time").unwrap_or(0),
-                        all_day: json_bool(&payload, "all_day").unwrap_or(false),
-                        calendar_id: json_i64(&payload, "calendar_id").unwrap_or(0),
-                        timezone: json_str(&payload, "timezone")
-                            .unwrap_or("Asia/Shanghai")
-                            .to_string(),
-                        color: json_str(&payload, "color").map(|s| s.to_string()),
-                        reminder: json_i64(&payload, "reminder").map(|v| v as i32),
-                        location: json_str(&payload, "location").map(|s| s.to_string()),
-                        updated_at: entry.created_at,
-                        client_id: Some(json_i64(&payload, "id").unwrap_or(0).to_string()),
-                    };
-                    match entry.action.as_str() {
-                        "create" => event_created.push(item),
-                        "update" => event_updated.push(item),
-                        "delete" => event_deleted.push(item.id),
-                        _ => {}
-                    }
-                }
-                "todo" => {
-                    let item = TodoSyncItem {
-                        id: json_i64(&payload, "id").unwrap_or(0),
-                        title: json_str(&payload, "title").unwrap_or("").to_string(),
-                        description: json_str(&payload, "description").map(|s| s.to_string()),
-                        due_date: json_i64(&payload, "due_date"),
-                        completed: json_bool(&payload, "completed").unwrap_or(false),
-                        priority: json_str(&payload, "priority")
-                            .unwrap_or("medium")
-                            .to_string(),
-                        calendar_id: json_i64(&payload, "calendar_id").unwrap_or(0),
-                        updated_at: entry.created_at,
-                        client_id: Some(json_i64(&payload, "id").unwrap_or(0).to_string()),
-                    };
-                    match entry.action.as_str() {
-                        "create" => todo_created.push(item),
-                        "update" => todo_updated.push(item),
-                        "delete" => todo_deleted.push(item.id),
-                        _ => {}
-                    }
-                }
-                _ => {
-                    log::warn!("未知实体类型: {}", entry.entity_type);
-                }
-            }
-        }
-
-        let batch_changes = BatchChanges {
-            calendars: EntityChanges {
-                created: calendar_created,
-                updated: calendar_updated,
-                deleted: calendar_deleted,
-            },
-            events: EntityChanges {
-                created: event_created,
-                updated: event_updated,
-                deleted: event_deleted,
-            },
-            todos: EntityChanges {
-                created: todo_created,
-                updated: todo_updated,
-                deleted: todo_deleted,
-            },
-        };
-
+        let (changes, _) = build_batch_changes_from_entries(self.db, local_changes);
         SyncUploadRequest {
             last_sync_at,
-            changes: batch_changes,
+            changes,
         }
     }
 
@@ -282,110 +390,8 @@ impl<'a> SyncExecutor<'a> {
 
         log::info!("本地未同步变更数量: {}", local_changes.len());
 
-        // 2. 将本地变更转换为 BatchChanges 格式
-        let mut calendar_created: Vec<CalendarSyncItem> = vec![];
-        let mut calendar_updated: Vec<CalendarSyncItem> = vec![];
-        let mut calendar_deleted: Vec<i64> = vec![];
-        let mut event_created: Vec<EventSyncItem> = vec![];
-        let mut event_updated: Vec<EventSyncItem> = vec![];
-        let mut event_deleted: Vec<i64> = vec![];
-        let mut todo_created: Vec<TodoSyncItem> = vec![];
-        let mut todo_updated: Vec<TodoSyncItem> = vec![];
-        let mut todo_deleted: Vec<i64> = vec![];
-
-        for entry in &local_changes {
-            let payload: serde_json::Value =
-                serde_json::from_str(&entry.payload).unwrap_or(serde_json::Value::Null);
-
-            match entry.entity_type.as_str() {
-                "calendar" => {
-                    let item = CalendarSyncItem {
-                        id: json_i64(&payload, "id").unwrap_or(0),
-                        name: json_str(&payload, "name").unwrap_or("").to_string(),
-                        color: json_str(&payload, "color").unwrap_or("#000000").to_string(),
-                        r#type: json_str(&payload, "type").unwrap_or("local").to_string(),
-                        account_id: json_i64(&payload, "account_id"),
-                        visible: json_bool(&payload, "visible").unwrap_or(true),
-                        sync_enabled: json_bool(&payload, "sync_enabled").unwrap_or(false),
-                        updated_at: entry.created_at,
-                    };
-                    match entry.action.as_str() {
-                        "create" => calendar_created.push(item),
-                        "update" => calendar_updated.push(item),
-                        "delete" => calendar_deleted.push(item.id),
-                        _ => {}
-                    }
-                }
-                "event" => {
-                    let item = EventSyncItem {
-                        id: json_i64(&payload, "id").unwrap_or(0),
-                        title: json_str(&payload, "title").unwrap_or("").to_string(),
-                        description: json_str(&payload, "description").map(|s| s.to_string()),
-                        start_time: json_i64(&payload, "start_time").unwrap_or(0),
-                        end_time: json_i64(&payload, "end_time").unwrap_or(0),
-                        all_day: json_bool(&payload, "all_day").unwrap_or(false),
-                        calendar_id: json_i64(&payload, "calendar_id").unwrap_or(0),
-                        timezone: json_str(&payload, "timezone")
-                            .unwrap_or("Asia/Shanghai")
-                            .to_string(),
-                        color: json_str(&payload, "color").map(|s| s.to_string()),
-                        reminder: json_i64(&payload, "reminder").map(|v| v as i32),
-                        location: json_str(&payload, "location").map(|s| s.to_string()),
-                        updated_at: entry.created_at,
-                        client_id: Some(json_i64(&payload, "id").unwrap_or(0).to_string()),
-                    };
-                    match entry.action.as_str() {
-                        "create" => event_created.push(item),
-                        "update" => event_updated.push(item),
-                        "delete" => event_deleted.push(item.id),
-                        _ => {}
-                    }
-                }
-                "todo" => {
-                    let item = TodoSyncItem {
-                        id: json_i64(&payload, "id").unwrap_or(0),
-                        title: json_str(&payload, "title").unwrap_or("").to_string(),
-                        description: json_str(&payload, "description").map(|s| s.to_string()),
-                        due_date: json_i64(&payload, "due_date"),
-                        completed: json_bool(&payload, "completed").unwrap_or(false),
-                        priority: json_str(&payload, "priority")
-                            .unwrap_or("medium")
-                            .to_string(),
-                        calendar_id: json_i64(&payload, "calendar_id").unwrap_or(0),
-                        updated_at: entry.created_at,
-                        client_id: Some(json_i64(&payload, "id").unwrap_or(0).to_string()),
-                    };
-                    match entry.action.as_str() {
-                        "create" => todo_created.push(item),
-                        "update" => todo_updated.push(item),
-                        "delete" => todo_deleted.push(item.id),
-                        _ => {}
-                    }
-                }
-                _ => {
-                    log::warn!("未知实体类型: {}", entry.entity_type);
-                }
-            }
-        }
-
-        let batch_changes = BatchChanges {
-            calendars: EntityChanges {
-                created: calendar_created,
-                updated: calendar_updated,
-                deleted: calendar_deleted,
-            },
-            events: EntityChanges {
-                created: event_created,
-                updated: event_updated,
-                deleted: event_deleted,
-            },
-            todos: EntityChanges {
-                created: todo_created,
-                updated: todo_updated,
-                deleted: todo_deleted,
-            },
-        };
-
+        // 2. 将本地变更转换为 BatchChanges 格式并上传
+        let (batch_changes, local_ids) = build_batch_changes_from_entries(self.db, &local_changes);
         // 3. 上传本地变更并拉取远端变更
         let upload_request = SyncUploadRequest {
             last_sync_at,
@@ -419,27 +425,49 @@ impl<'a> SyncExecutor<'a> {
         // 4. 应用远端变更到本地
         let apply_result = self.apply_server_changes(user_id, &download_response.server_changes);
 
-        // 5. 标记本地变更为已同步
-        let local_ids: Vec<i64> = local_changes.iter().map(|c| c.id).collect();
-        if !local_ids.is_empty() {
-            if let Err(e) = self.tracker.mark_synced_batch(&local_ids) {
-                log::error!("标记已同步失败: {}", e);
-            }
-        }
-
-        // 6. 组装结果
+        // 5. 组装结果（部分失败或落库失败时保守不清理 sync_log、不推进同步水位）
         let mut result = SyncResult::ok(download_response.server_time, download_response.sync_token);
         result.uploaded = local_ids.len();
         result.downloaded = downloaded_count;
 
-        match apply_result {
+        let apply_ok = match apply_result {
             Ok(conflicts) => {
                 result.conflicts = conflicts;
+                true
             }
             Err(e) => {
                 result.success = false;
                 result.errors.push(format!("应用远端变更失败: {}", e));
+                false
             }
+        };
+
+        if !download_response.failed.is_empty() {
+            result.success = false;
+            for f in &download_response.failed {
+                result.errors.push(format!(
+                    "部分条目上传失败: type={:?}, id={:?}, client_id={:?}, reason={}",
+                    f.r#type,
+                    f.id,
+                    f.client_id,
+                    f.reason.as_deref().unwrap_or("未知原因")
+                ));
+            }
+        }
+
+        if result.success && apply_ok {
+            if !local_ids.is_empty() {
+                if let Err(e) = self.tracker.mark_synced_batch(&local_ids) {
+                    result.success = false;
+                    result.errors.push(format!("标记已同步失败: {}", e));
+                }
+            }
+        } else {
+            result.uploaded = 0;
+            log::warn!(
+                "批量同步存在失败或落库错误，保留 {} 条本地待同步变更待下次重试",
+                local_ids.len()
+            );
         }
 
         log::info!(
@@ -524,76 +552,46 @@ impl<'a> SyncExecutor<'a> {
         let mut conflict_count = 0;
 
         self.db.execute_in_transaction(|tx| {
-            // 应用日历变更
+            // 应用日历变更（真实写入错误直接返回 Err，使事务回滚）
             for item in &changes.calendars.created {
-                if let Err(e) = self.apply_calendar_create(tx, Some(user_id), item) {
-                    log::error!("应用日历创建变更失败: id={}, error={}", item.id, e);
-                }
+                self.apply_calendar_create(tx, Some(user_id), item).map_err(|e| { log::error!("apply_server_changes 写入失败: {}", e); rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some(e.to_string())) })?;
             }
             for item in &changes.calendars.updated {
-                match self.apply_calendar_update(tx, Some(user_id), item) {
-                    Ok(has_conflict) => {
-                        if has_conflict {
-                            conflict_count += 1;
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("应用日历更新变更失败: id={}, error={}", item.id, e);
-                    }
+                let has_conflict = self.apply_calendar_update(tx, Some(user_id), item).map_err(|e| { log::error!("apply_server_changes 写入失败: {}", e); rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some(e.to_string())) })?;
+                if has_conflict {
+                    conflict_count += 1;
                 }
             }
             for id in &changes.calendars.deleted {
-                if let Err(e) = self.apply_calendar_delete(tx, *id) {
-                    log::error!("应用日历删除变更失败: id={}, error={}", id, e);
-                }
+                self.apply_calendar_delete(tx, *id).map_err(|e| { log::error!("apply_server_changes 写入失败: {}", e); rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some(e.to_string())) })?;
             }
 
             // 应用事件变更
             for item in &changes.events.created {
-                if let Err(e) = self.apply_event_create(tx, Some(user_id), item) {
-                    log::error!("应用事件创建变更失败: id={}, error={}", item.id, e);
-                }
+                self.apply_event_create(tx, Some(user_id), item).map_err(|e| { log::error!("apply_server_changes 写入失败: {}", e); rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some(e.to_string())) })?;
             }
             for item in &changes.events.updated {
-                match self.apply_event_update(tx, item) {
-                    Ok(has_conflict) => {
-                        if has_conflict {
-                            conflict_count += 1;
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("应用事件更新变更失败: id={}, error={}", item.id, e);
-                    }
+                let has_conflict = self.apply_event_update(tx, item).map_err(|e| { log::error!("apply_server_changes 写入失败: {}", e); rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some(e.to_string())) })?;
+                if has_conflict {
+                    conflict_count += 1;
                 }
             }
             for id in &changes.events.deleted {
-                if let Err(e) = self.apply_event_delete(tx, *id) {
-                    log::error!("应用事件删除变更失败: id={}, error={}", id, e);
-                }
+                self.apply_event_delete(tx, *id).map_err(|e| { log::error!("apply_server_changes 写入失败: {}", e); rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some(e.to_string())) })?;
             }
 
             // 应用待办变更
             for item in &changes.todos.created {
-                if let Err(e) = self.apply_todo_create(tx, Some(user_id), item) {
-                    log::error!("应用待办创建变更失败: id={}, error={}", item.id, e);
-                }
+                self.apply_todo_create(tx, Some(user_id), item).map_err(|e| { log::error!("apply_server_changes 写入失败: {}", e); rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some(e.to_string())) })?;
             }
             for item in &changes.todos.updated {
-                match self.apply_todo_update(tx, item) {
-                    Ok(has_conflict) => {
-                        if has_conflict {
-                            conflict_count += 1;
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("应用待办更新变更失败: id={}, error={}", item.id, e);
-                    }
+                let has_conflict = self.apply_todo_update(tx, item).map_err(|e| { log::error!("apply_server_changes 写入失败: {}", e); rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some(e.to_string())) })?;
+                if has_conflict {
+                    conflict_count += 1;
                 }
             }
             for id in &changes.todos.deleted {
-                if let Err(e) = self.apply_todo_delete(tx, *id) {
-                    log::error!("应用待办删除变更失败: id={}, error={}", id, e);
-                }
+                self.apply_todo_delete(tx, *id).map_err(|e| { log::error!("apply_server_changes 写入失败: {}", e); rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some(e.to_string())) })?;
             }
 
             Ok(())
@@ -633,7 +631,7 @@ impl<'a> SyncExecutor<'a> {
                 );
                 tx.execute(
                     "UPDATE events SET title=?1, description=?2, start_time=?3, end_time=?4, all_day=?5, 
-                        calendar_id=?6, color=?7, reminder=?8, location=?9, external_id=?10,
+                        calendar_id=COALESCE((SELECT id FROM calendars WHERE external_id = ?15 OR id = ?6 LIMIT 1), ?6), color=?7, reminder=?8, location=?9, external_id=?10,
                         user_id=?11, timezone=?12, updated_at=?13, deleted_at=NULL 
                      WHERE id=?14",
                     rusqlite::params![
@@ -697,18 +695,22 @@ impl<'a> SyncExecutor<'a> {
         tx: &rusqlite::Transaction,
         item: &EventSyncItem,
     ) -> DatabaseResult<bool> {
-        let has_conflict = Self::check_conflict_by_updated_at(tx, "events", item.id, item.updated_at)?;
+        let target_id = find_local_id_by_remote(tx, "events", item.id, item.client_id.as_deref()).unwrap_or(item.id);
+        let has_conflict = Self::check_conflict_by_updated_at(tx, "events", target_id, item.updated_at)?;
         let now = chrono::Utc::now().timestamp_millis();
+        let server_id_str = item.id.to_string();
+        let calendar_id = find_local_id_by_remote(tx, "calendars", item.calendar_id, None).unwrap_or(item.calendar_id);
         tx.execute(
-            "UPDATE events SET title=?1, description=?2, start_time=?3, end_time=?4, all_day=?5, calendar_id=?6, color=?7, reminder=?8, location=?9, updated_at=?10 WHERE id=?11",
+            "UPDATE events SET title=?1, description=?2, start_time=?3, end_time=?4, all_day=?5, calendar_id=?6, color=?7, reminder=?8, location=?9, external_id=?10, repeat_rule=COALESCE(?11, repeat_rule), updated_at=?12 WHERE id=?13",
             rusqlite::params![
                 item.title, item.description, item.start_time, item.end_time,
-                item.all_day, item.calendar_id, item.color, item.reminder, item.location,
-                now, item.id,
+                item.all_day, calendar_id, item.color, item.reminder, item.location,
+                server_id_str, item.repeat_rule, now, target_id,
             ],
         )?;
         Ok(has_conflict)
     }
+
 
     /// 应用事件删除变更
     fn apply_event_delete(
@@ -717,12 +719,14 @@ impl<'a> SyncExecutor<'a> {
         id: i64,
     ) -> DatabaseResult<bool> {
         let now = chrono::Utc::now().timestamp_millis();
+        let target_id = find_local_id_by_remote(tx, "events", id, None).unwrap_or(id);
         tx.execute(
             "UPDATE events SET deleted_at=?1, updated_at=?2 WHERE id=?3",
-            rusqlite::params![now, now, id],
+            rusqlite::params![now, now, target_id],
         )?;
         Ok(false)
     }
+
 
     /// 应用待办创建变更
     ///
@@ -818,17 +822,21 @@ impl<'a> SyncExecutor<'a> {
         tx: &rusqlite::Transaction,
         item: &TodoSyncItem,
     ) -> DatabaseResult<bool> {
-        let has_conflict = Self::check_conflict_by_updated_at(tx, "todos", item.id, item.updated_at)?;
+        let target_id = find_local_id_by_remote(tx, "todos", item.id, item.client_id.as_deref()).unwrap_or(item.id);
+        let has_conflict = Self::check_conflict_by_updated_at(tx, "todos", target_id, item.updated_at)?;
         let now = chrono::Utc::now().timestamp_millis();
+        let server_id_str = item.id.to_string();
+        let calendar_id = find_local_id_by_remote(tx, "calendars", item.calendar_id, None).unwrap_or(item.calendar_id);
         tx.execute(
-            "UPDATE todos SET title=?1, description=?2, due_date=?3, completed=?4, priority=?5, calendar_id=?6, updated_at=?7 WHERE id=?8",
+            "UPDATE todos SET title=?1, description=?2, due_date=?3, completed=?4, priority=?5, calendar_id=?6, external_id=?7, updated_at=?8 WHERE id=?9",
             rusqlite::params![
                 item.title, item.description, item.due_date, item.completed,
-                item.priority, item.calendar_id, now, item.id,
+                item.priority, calendar_id, server_id_str, now, target_id,
             ],
         )?;
         Ok(has_conflict)
     }
+
 
     /// 应用待办删除变更
     fn apply_todo_delete(
@@ -837,12 +845,14 @@ impl<'a> SyncExecutor<'a> {
         id: i64,
     ) -> DatabaseResult<bool> {
         let now = chrono::Utc::now().timestamp_millis();
+        let target_id = find_local_id_by_remote(tx, "todos", id, None).unwrap_or(id);
         tx.execute(
             "UPDATE todos SET deleted_at=?1, updated_at=?2 WHERE id=?3",
-            rusqlite::params![now, now, id],
+            rusqlite::params![now, now, target_id],
         )?;
         Ok(false)
     }
+
 
     /// 应用日历创建变更
     fn apply_calendar_create(
@@ -861,18 +871,19 @@ impl<'a> SyncExecutor<'a> {
             item.account_id
         };
 
+        let external_id_str = item.external_id.clone().unwrap_or_else(|| item.id.to_string());
         tx.execute(
-            "INSERT INTO calendars (id, name, color, type, account_id, visible, sync_enabled, user_id, timezone, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO calendars (id, name, color, type, account_id, visible, sync_enabled, external_id, user_id, timezone, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name, color=excluded.color, type=excluded.type,
                 account_id=excluded.account_id, visible=excluded.visible,
-                sync_enabled=excluded.sync_enabled, user_id=excluded.user_id,
+                sync_enabled=excluded.sync_enabled, external_id=excluded.external_id, user_id=excluded.user_id,
                 timezone=excluded.timezone, updated_at=excluded.updated_at,
                 deleted_at=NULL",
             rusqlite::params![
                 item.id, item.name, item.color, item.r#type, db_account_id, item.visible, item.sync_enabled,
-                user_id, timezone, now, item.updated_at,
+                external_id_str, user_id, timezone, now, item.updated_at,
             ],
         )?;
         Ok(false)
@@ -885,25 +896,25 @@ impl<'a> SyncExecutor<'a> {
         user_id: Option<i64>,
         item: &CalendarSyncItem,
     ) -> DatabaseResult<bool> {
-        let has_conflict = Self::check_conflict_by_updated_at(tx, "calendars", item.id, item.updated_at)?;
+        let target_id = find_local_id_by_remote(tx, "calendars", item.id, item.client_id.as_deref()).unwrap_or(item.id);
+        let has_conflict = Self::check_conflict_by_updated_at(tx, "calendars", target_id, item.updated_at)?;
         let now = chrono::Utc::now().timestamp_millis();
-
-        // 在线日历/本地默认日历不应存入外部 accounts 外键，防止因找不到账号引发外键约束失效
         let db_account_id = if item.r#type == "local" || item.r#type == "online" {
             None
         } else {
             item.account_id
         };
-
+        let server_id_str = item.external_id.clone().unwrap_or_else(|| item.id.to_string());
         tx.execute(
-            "UPDATE calendars SET name=?1, color=?2, type=?3, account_id=?4, visible=?5, sync_enabled=?6, user_id=?7, updated_at=?8 WHERE id=?9",
+            "UPDATE calendars SET name=?1, color=?2, type=?3, account_id=?4, visible=?5, sync_enabled=?6, user_id=?7, external_id=?8, updated_at=?9 WHERE id=?10",
             rusqlite::params![
                 item.name, item.color, item.r#type, db_account_id, item.visible, item.sync_enabled,
-                user_id, now, item.id,
+                user_id, server_id_str, now, target_id,
             ],
         )?;
         Ok(has_conflict)
     }
+
 
     /// 应用日历删除变更
     fn apply_calendar_delete(
@@ -912,12 +923,14 @@ impl<'a> SyncExecutor<'a> {
         id: i64,
     ) -> DatabaseResult<bool> {
         let now = chrono::Utc::now().timestamp_millis();
+        let target_id = find_local_id_by_remote(tx, "calendars", id, None).unwrap_or(id);
         tx.execute(
             "UPDATE calendars SET deleted_at=?1, updated_at=?2 WHERE id=?3",
-            rusqlite::params![now, now, id],
+            rusqlite::params![now, now, target_id],
         )?;
         Ok(false)
     }
+
 
     /// 冲突检测（Last-Wins 策略）
     ///
@@ -1058,6 +1071,8 @@ mod tests {
                     location: None,
                     updated_at: 1700000000000,
                     client_id: None,
+                    repeat_rule: None,
+                    external_id: None,
                 }],
                 updated: vec![],
                 deleted: vec![],
@@ -1114,6 +1129,8 @@ mod tests {
                     location: None,
                     updated_at: now + 1000,
                     client_id: None,
+                    repeat_rule: None,
+                    external_id: None,
                 }],
                 deleted: vec![],
             },
@@ -1192,6 +1209,8 @@ mod tests {
                     visible: true,
                     sync_enabled: false,
                     updated_at: 1700000000000,
+                    client_id: None,
+                    external_id: None,
                 }],
                 updated: vec![],
                 deleted: vec![],
@@ -1235,6 +1254,7 @@ mod tests {
                     calendar_id,
                     updated_at: 1700000000000,
                     client_id: None,
+                    external_id: None,
                 }],
                 updated: vec![],
                 deleted: vec![],
@@ -1291,6 +1311,8 @@ mod tests {
                     location: None,
                     updated_at: now,
                     client_id: None,
+                    repeat_rule: None,
+                    external_id: None,
                 }],
                 deleted: vec![],
             },
@@ -1338,6 +1360,8 @@ mod tests {
                     location: None,
                     updated_at: now,
                     client_id: None,
+                    repeat_rule: None,
+                    external_id: None,
                 }],
                 deleted: vec![],
             },
@@ -1387,6 +1411,97 @@ mod tests {
         assert_eq!(result.errors[0], "同步失败");
     }
 
+    /// Mock API 包装器：返回指定 failed 列表或构造特定远端变更，用于验证部分失败保护
+    struct FailingUploadApi {
+        response: crate::api::SyncDownloadResponse,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::api::CalendarApi for FailingUploadApi {
+        fn as_any(&self) -> &dyn std::any::Any { self }
+        async fn login(&self, _: crate::api::LoginRequest) -> crate::api::ApiResult<crate::api::AuthResponse> { unimplemented!() }
+        async fn register(&self, _: crate::api::RegisterRequest) -> crate::api::ApiResult<crate::api::AuthResponse> { unimplemented!() }
+        async fn github_oauth(&self, _: &str, _: &str) -> crate::api::ApiResult<crate::api::AuthResponse> { unimplemented!() }
+        async fn refresh_token(&self, _: &str) -> crate::api::ApiResult<crate::api::RefreshTokenResponse> { unimplemented!() }
+        async fn get_profile(&self) -> crate::api::ApiResult<crate::api::UserProfile> { unimplemented!() }
+        async fn sync_upload(&self, _: SyncUploadRequest) -> crate::api::ApiResult<crate::api::SyncDownloadResponse> {
+            Ok(self.response.clone())
+        }
+        async fn sync_download(&self, _: Option<i64>) -> crate::api::ApiResult<crate::api::SyncDownloadResponse> {
+            Ok(self.response.clone())
+        }
+        async fn get_calendars(&self) -> crate::api::ApiResult<Vec<crate::api::CalendarDTO>> { unimplemented!() }
+        async fn create_calendar(&self, _: crate::api::CalendarDTO) -> crate::api::ApiResult<crate::api::CalendarDTO> { unimplemented!() }
+        async fn update_calendar(&self, _: crate::api::CalendarDTO) -> crate::api::ApiResult<crate::api::CalendarDTO> { unimplemented!() }
+        async fn delete_calendar(&self, _: i64) -> crate::api::ApiResult<()> { unimplemented!() }
+        async fn get_events(&self, _: i64) -> crate::api::ApiResult<Vec<crate::api::EventDTO>> { unimplemented!() }
+        async fn create_event(&self, _: crate::api::EventDTO) -> crate::api::ApiResult<crate::api::EventDTO> { unimplemented!() }
+        async fn update_event(&self, _: crate::api::EventDTO) -> crate::api::ApiResult<crate::api::EventDTO> { unimplemented!() }
+        async fn delete_event(&self, _: i64) -> crate::api::ApiResult<()> { unimplemented!() }
+        async fn get_todos(&self, _: i64) -> crate::api::ApiResult<Vec<crate::api::TodoDTO>> { unimplemented!() }
+        async fn create_todo(&self, _: crate::api::TodoDTO) -> crate::api::ApiResult<crate::api::TodoDTO> { unimplemented!() }
+        async fn update_todo(&self, _: crate::api::TodoDTO) -> crate::api::ApiResult<crate::api::TodoDTO> { unimplemented!() }
+        async fn delete_todo(&self, _: i64) -> crate::api::ApiResult<()> { unimplemented!() }
+    }
+
+    /// 测试：响应 failed 非空时不标记已同步、不清理 sync_log
+    #[tokio::test]
+    async fn test_batch_sync_partial_failure_keeps_sync_log() {
+        let db = setup_test_db();
+        let _uid = create_test_user(&db);
+        let _cal = create_test_calendar(&db);
+        let tracker = ChangeTracker::new(&db);
+        tracker.track_change(Some(1), "todo", 10, "create", r#"{"id":10,"title":"t"}"#).unwrap();
+        tracker.track_change(Some(1), "todo", 11, "create", r#"{"id":11,"title":"t2"}"#).unwrap();
+
+        let api = Arc::new(FailingUploadApi {
+            response: crate::api::SyncDownloadResponse {
+                server_changes: BatchChanges::default(),
+                sync_token: "tok".to_string(),
+                server_time: 9999,
+                failed: vec![crate::api::BatchSyncFailure {
+                    id: Some("11".to_string()),
+                    client_id: Some("11".to_string()),
+                    r#type: Some("todo".to_string()),
+                    reason: Some("quota exceeded".to_string()),
+                }],
+            },
+        });
+        let executor = SyncExecutor::new(&db, api);
+        let result = executor.batch_sync(1, Some(100)).await;
+        assert!(!result.success);
+        assert!(!result.errors.is_empty());
+        let unsynced = executor.get_unsynced_changes(1).unwrap();
+        assert_eq!(unsynced.len(), 2, "部分失败时本地 sync_log 必须全部保留");
+    }
+
+    /// 测试：apply_server_changes 中任意一行写入失败时整个事务回滚
+    #[test]
+    fn test_apply_server_changes_rolls_back_on_error() {
+        let db = setup_test_db();
+        let api = Arc::new(MockApiClient::new());
+        let executor = SyncExecutor::new(&db, api);
+
+        // 第一个日历正常（local 无 account 外键），第二个日历 type=caldav 且 account_id 不存在触发外键约束失败
+        let item1 = CalendarSyncItem {
+            id: 9001, name: "正常日历".to_string(), color: "#fff".to_string(), r#type: "local".to_string(),
+            account_id: None, visible: true, sync_enabled: false, updated_at: 1, client_id: None, external_id: None,
+        };
+        let item2 = CalendarSyncItem {
+            id: 9002, name: "外键失败日历".to_string(), color: "#fff".to_string(), r#type: "caldav".to_string(),
+            account_id: Some(999999), visible: true, sync_enabled: false, updated_at: 1, client_id: None, external_id: None,
+        };
+        let mut changes = BatchChanges::default();
+        changes.calendars.created = vec![item1, item2];
+
+        let result = executor.apply_server_changes(1, &changes);
+        assert!(result.is_err(), "单行写入失败必须返回 Err");
+        let count: i64 = db.execute(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM calendars WHERE id = 9001", [], |r| r.get(0))
+        }).unwrap();
+        assert_eq!(count, 0, "事务回滚后第一条已执行的插入也不应落库");
+    }
+
     /// 测试批量变更应用（事务性）
     #[test]
     fn test_apply_multiple_changes_transactional() {
@@ -1413,6 +1528,8 @@ mod tests {
                         location: None,
                         updated_at: 1700000000000,
                         client_id: None,
+                        repeat_rule: None,
+                        external_id: None,
                     },
                     EventSyncItem {
                         id: 102,
@@ -1428,6 +1545,8 @@ mod tests {
                         location: None,
                         updated_at: 1700000000000,
                         client_id: None,
+                        repeat_rule: None,
+                        external_id: None,
                     },
                 ],
                 updated: vec![],

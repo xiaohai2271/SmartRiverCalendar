@@ -3,6 +3,17 @@ import type { User } from '@/types/auth'
 import { safeInvoke } from '@/utils/tauri'
 import { RepositoryError, RepoErrorCodes } from '../errors'
 
+/** 从 Rust 抛出的错误字符串中提取业务可读信息（去掉 HTTP 响应体包装） */
+function formatRustAuthError(raw: unknown, fallback: string): string {
+  const msg = raw instanceof Error ? raw.message : typeof raw === 'string' ? raw : ''
+  if (!msg) return fallback
+  const bizMatch = msg.match(/业务错误 \((\d+)\):\s*([^"\n]+)/)
+  if (bizMatch) return bizMatch[2].trim()
+  const clientMatch = msg.match(/"message"\s*:\s*"([^"]+)"/)
+  if (clientMatch) return clientMatch[1]
+  return msg.replace(/^登录失败:\s*/, '').replace(/^注册失败:\s*/, '') || fallback
+}
+
 /** Tauri 认证 Repository 实现 */
 export class TauriAuthRepository implements IAuthRepository {
   private readonly platform = 'tauri' as const
@@ -16,7 +27,9 @@ export class TauriAuthRepository implements IAuthRepository {
     } | null
 
     try {
-      response = await safeInvoke<{
+      // 使用 invoke 而非 safeInvoke，避免网络错误/密码错误被吞成 null 后无法提示真实原因
+      const { invoke } = await import('@tauri-apps/api/core')
+      response = await invoke<{
         user_id: number
         access_token: string
         refresh_token: string
@@ -26,9 +39,10 @@ export class TauriAuthRepository implements IAuthRepository {
         password: encryptedPassword,
       })
     } catch (error) {
+      const message = formatRustAuthError(error, '登录请求失败，请检查网络连接')
       throw new RepositoryError({
         code: RepoErrorCodes.NETWORK_ERROR,
-        message: '登录请求失败',
+        message,
         platform: this.platform,
         cause: error,
       })
@@ -59,7 +73,8 @@ export class TauriAuthRepository implements IAuthRepository {
     } | null
 
     try {
-      response = await safeInvoke<{
+      const { invoke } = await import('@tauri-apps/api/core')
+      response = await invoke<{
         user_id: number
         access_token: string
         refresh_token: string
@@ -70,9 +85,10 @@ export class TauriAuthRepository implements IAuthRepository {
         display_name: displayName,
       })
     } catch (error) {
+      const message = formatRustAuthError(error, '注册请求失败，请检查网络连接')
       throw new RepositoryError({
         code: RepoErrorCodes.NETWORK_ERROR,
-        message: '注册请求失败',
+        message,
         platform: this.platform,
         cause: error,
       })
@@ -192,29 +208,72 @@ export class TauriAuthRepository implements IAuthRepository {
   }
 
   async loginWithOAuth(params: OAuthParams): Promise<AuthResult> {
-    const response = await safeInvoke<{
-      user_id: number
-      access_token: string
-      refresh_token: string
-      expires_in: number
-    }>('auth_oauth_github', {
-      clientId: params.clientId,
-      redirectUri: params.redirectUri,
+    // 桌面端直接走 Appwrite 原生 OAuth2 Token 流程：
+    // Rust 启动本地一次性 HTTP 监听并打开浏览器，单次 invoke 直接 await 返回业务 Token
+    const { invoke } = await import('@tauri-apps/api/core')
+
+    let timeout: ReturnType<typeof setTimeout> | null = null
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => {
+        void invoke('auth_oauth_cancel').catch(() => undefined)
+        reject(new RepositoryError({
+          code: RepoErrorCodes.NETWORK_ERROR,
+          message: 'GitHub 登录超时（5 分钟未完成授权），请重试',
+          platform: this.platform,
+        }))
+      }, 5 * 60 * 1000)
     })
 
-    if (!response?.access_token) {
-      throw new RepositoryError({
-        code: RepoErrorCodes.VALIDATION_ERROR,
-        message: 'GitHub OAuth 登录失败',
-        platform: this.platform,
-      })
-    }
+    try {
+      const response = await Promise.race([
+        invoke<{
+          user_id?: number
+          userId?: number
+          access_token?: string
+          accessToken?: string
+          refresh_token?: string
+          refreshToken?: string
+          expires_in?: number
+          expiresIn?: number
+        }>('auth_oauth_start', { provider: params.provider || 'github' }),
+        timeoutPromise,
+      ])
 
-    return {
-      userId: response.user_id,
-      accessToken: response.access_token,
-      refreshToken: response.refresh_token,
-      expiresIn: response.expires_in,
+      const accessToken = response?.access_token ?? response?.accessToken
+      if (!accessToken) {
+        throw new RepositoryError({
+          code: RepoErrorCodes.VALIDATION_ERROR,
+          message: '登录失败：无效的认证响应',
+          platform: this.platform,
+        })
+      }
+
+      return {
+        userId: response.user_id ?? response.userId ?? 0,
+        accessToken,
+        refreshToken: response.refresh_token ?? response.refreshToken ?? '',
+        expiresIn: response.expires_in ?? response.expiresIn ?? 7200,
+      }
+    } catch (error) {
+      if (error instanceof RepositoryError) throw error
+      throw new RepositoryError({
+        code: RepoErrorCodes.NETWORK_ERROR,
+        message: formatRustAuthError(error, 'GitHub 登录失败'),
+        platform: this.platform,
+        cause: error,
+      })
+    } finally {
+      if (timeout) clearTimeout(timeout)
+    }
+  }
+
+  /** 取消正在进行的 GitHub OAuth 登录 */
+  async cancelOAuthLogin(): Promise<void> {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core')
+      await invoke('auth_oauth_cancel')
+    } catch {
+      // 取消失败可忽略
     }
   }
 }
