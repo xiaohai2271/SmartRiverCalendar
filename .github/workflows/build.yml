@@ -218,13 +218,18 @@ jobs:
     outputs:
       tag_name: ${{ steps.meta.outputs.tag }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: 计算 Release tag
-        id: meta
+      - name: 计算 Release tag 并挂载产物
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NOTES: ${{ github.event.release.body || '小河日历版本发布' }}
         run: |
           if [ "${{ github.event_name }}" = "release" ]; then
             TAG="${{ github.event.release.tag_name }}"
@@ -233,31 +238,22 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
-
-      - name: 确认 GitHub Release 存在（不存在则从 main 创建）
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          NOTES: ${{ github.event.release.body || '小河日历版本发布' }}
-        run: |
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --target main --title "$RELEASE_TAG" --notes "$NOTES"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target main --title "$TAG" --notes "$NOTES"
           fi
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v1
-        with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          files: artifacts/**/*
-          draft: false
-          fail_on_unmatched_files: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          mapfile -t FILES < <(find artifacts -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.AppImage" -o -name "*.dmg" -o -name "*.sig" \))
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "::error::未找到任何可发布的安装包产物"
+            exit 1
+          fi
+          gh release upload "$TAG" --clobber "${FILES[@]}"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
 
   publish-appwrite:
     needs: [release, build-windows]
     # 正式 release 自动发布；手动触发需显式传入 version 且勾选 publish_appwrite，防止误覆盖线上更新源
-    if: always() && !cancelled() && (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish_appwrite == true && inputs.version != '')) && needs.build-windows.result == 'success'
+    # 必须等待 GitHub Release 挂载产物成功且 Windows 构建成功后才更新线上更新源
+    if: always() && !cancelled() && needs.release.result == 'success' && needs.build-windows.result == 'success' && (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish_appwrite == true && inputs.version != ''))
     runs-on: ubuntu-latest
     permissions:
       contents: read
