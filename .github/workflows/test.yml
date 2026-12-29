@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   branch-and-version:
-    name: 分支与版本规范
+    name: 鍒嗘敮涓庣増鏈鑼?
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -23,17 +23,17 @@ jobs:
         with:
           node-version: '20'
 
-      - name: 校验分支命名规范
+      - name: 鏍￠獙鍒嗘敮鍛藉悕瑙勮寖
         run: node scripts/verify-branch.mjs "${{ github.head_ref || github.ref_name }}"
 
-      - name: 校验版本号一致性
+      - name: 鏍￠獙鐗堟湰鍙蜂竴鑷存€?
         run: node scripts/verify-release.mjs
 
-      - name: 运行规则校验脚本自测
+      - name: 杩愯瑙勫垯鏍￠獙鑴氭湰鑷祴
         run: node --test scripts/verify-scripts.test.mjs
 
   unit-tests:
-    name: 单元测试 (Vitest)
+    name: 鍗曞厓娴嬭瘯 (Vitest)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -41,8 +41,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: 10
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -78,7 +76,7 @@ jobs:
           path: coverage/
 
   e2e-web-tests:
-    name: Web 端 E2E (Playwright)
+    name: Web 绔?E2E (Playwright)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -86,8 +84,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: 10
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -106,7 +102,7 @@ jobs:
           if [ -d "e2e/web" ] && [ "$(ls -A e2e/web)" ]; then
             npx playwright test --config e2e/playwright.config.ts --reporter=list
           else
-            echo "暂无 Web E2E 测试"
+            echo "鏆傛棤 Web E2E 娴嬭瘯"
           fi
 
       - name: Upload E2E screenshots
@@ -116,10 +112,10 @@ jobs:
           name: e2e-screenshots
           path: e2e/test-results/
 
-  # 桌面端 E2E 暂不可行（需要 tauri-driver + 构建桌面应用），添加占位 job
+  # 妗岄潰绔?E2E 鏆備笉鍙锛堥渶瑕?tauri-driver + 鏋勫缓妗岄潰搴旂敤锛夛紝娣诲姞鍗犱綅 job
   e2e-tauri-tests:
-    name: 桌面端 E2E (WebDriverIO) — 暂未启用
+    name: 妗岄潰绔?E2E (WebDriverIO) 鈥?鏆傛湭鍚敤
     runs-on: windows-latest
-    if: false  # 手动启用
+    if: false  # 鎵嬪姩鍚敤
     steps:
-      - run: echo "桌面端 E2E 测试需要 tauri-driver 和构建好的桌面应用，暂未配置"
+      - run: echo "妗岄潰绔?E2E 娴嬭瘯闇€瑕?tauri-driver 鍜屾瀯寤哄ソ鐨勬闈㈠簲鐢紝鏆傛湭閰嶇疆"

@@ -29,7 +29,7 @@ on:
 
 jobs:
   verify-release:
-    name: 版本与发布来源校验
+    name: 鐗堟湰涓庡彂甯冩潵婧愭牎楠?
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -42,13 +42,13 @@ jobs:
         with:
           node-version: '22'
 
-      - name: 校验版本一致性与 tag 来源
+      - name: 鏍￠獙鐗堟湰涓€鑷存€т笌 tag 鏉ユ簮
         run: |
           if [ "${{ github.event_name }}" = "release" ]; then
             node scripts/verify-release.mjs --tag "${{ github.event.release.tag_name }}"
           elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.version }}" ]; then
             if [ "${{ github.ref_name }}" != "main" ]; then
-              echo "::error::手动发布只能从 main 分支触发（当前: ${{ github.ref_name }}）"
+              echo "::error::鎵嬪姩鍙戝竷鍙兘浠?main 鍒嗘敮瑙﹀彂锛堝綋鍓? ${{ github.ref_name }}锛?
               exit 1
             fi
             node scripts/verify-release.mjs --expect-version "${{ inputs.version }}"
@@ -68,8 +68,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: 10
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -123,8 +121,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: 10
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -177,8 +173,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: 10
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -216,7 +210,7 @@ jobs:
 
   release:
     needs: [build-windows, build-linux, build-macos]
-    # 正式 release 事件或手动发布（Windows 成功）时挂载产物到 GitHub Release
+    # 姝ｅ紡 release 浜嬩欢鎴栨墜鍔ㄥ彂甯冿紙Windows 鎴愬姛锛夋椂鎸傝浇浜х墿鍒?GitHub Release
     if: always() && !cancelled() && (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.version != '')) && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success' || needs.build-macos.result == 'success')
     runs-on: ubuntu-latest
     permissions:
@@ -229,7 +223,7 @@ jobs:
         with:
           path: artifacts
 
-      - name: 计算 Release tag
+      - name: 璁＄畻 Release tag
         id: meta
         run: |
           if [ "${{ github.event_name }}" = "release" ]; then
@@ -240,11 +234,11 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
 
-      - name: 确认 GitHub Release 存在（不存在则从 main 创建）
+      - name: 纭 GitHub Release 瀛樺湪锛堜笉瀛樺湪鍒欎粠 main 鍒涘缓锛?
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          NOTES: ${{ github.event.release.body || '小河日历版本发布' }}
+          NOTES: ${{ github.event.release.body || '灏忔渤鏃ュ巻鐗堟湰鍙戝竷' }}
         run: |
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" --target main --title "$RELEASE_TAG" --notes "$NOTES"
@@ -262,7 +256,7 @@ jobs:
 
   publish-appwrite:
     needs: [release, build-windows]
-    # 正式 release 自动发布；手动触发需显式传入 version 且勾选 publish_appwrite，防止误覆盖线上更新源
+    # 姝ｅ紡 release 鑷姩鍙戝竷锛涙墜鍔ㄨЕ鍙戦渶鏄惧紡浼犲叆 version 涓斿嬀閫?publish_appwrite锛岄槻姝㈣瑕嗙洊绾夸笂鏇存柊婧?
     if: always() && !cancelled() && (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish_appwrite == true && inputs.version != '')) && needs.build-windows.result == 'success'
     runs-on: ubuntu-latest
     permissions:
@@ -281,7 +275,7 @@ jobs:
         with:
           node-version: '22'
 
-      - name: 校验发布版本号（禁止用分支名当版本号）
+      - name: 鏍￠獙鍙戝竷鐗堟湰鍙凤紙绂佹鐢ㄥ垎鏀悕褰撶増鏈彿锛?
         run: |
           if [ "${{ github.event_name }}" = "release" ]; then
             VERSION="${{ github.event.release.tag_name }}"
@@ -292,12 +286,12 @@ jobs:
           echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
           node scripts/verify-release.mjs --tag "v$VERSION"
 
-      - name: 检查 APPWRITE_API_KEY 已配置
+      - name: 妫€鏌?APPWRITE_API_KEY 宸查厤缃?
         env:
           APPWRITE_API_KEY: ${{ secrets.APPWRITE_API_KEY }}
         run: |
           if [ -z "$APPWRITE_API_KEY" ]; then
-            echo "::error::缺少 GitHub Secret APPWRITE_API_KEY，无法发布到 Appwrite 更新源"
+            echo "::error::缂哄皯 GitHub Secret APPWRITE_API_KEY锛屾棤娉曞彂甯冨埌 Appwrite 鏇存柊婧?
             exit 1
           fi
 
@@ -305,7 +299,7 @@ jobs:
         run: npm install node-appwrite@^33.1.0 --prefix apps/server --no-save --no-package-lock
 
       - name: Publish release to Appwrite
-        run: node apps/server/scripts/publish-release.mjs --dir artifacts --version "$RELEASE_VERSION" --notes "小河日历 v$RELEASE_VERSION 正式版"
+        run: node apps/server/scripts/publish-release.mjs --dir artifacts --version "$RELEASE_VERSION" --notes "灏忔渤鏃ュ巻 v$RELEASE_VERSION 姝ｅ紡鐗?
         env:
           APPWRITE_ENDPOINT: ${{ vars.APPWRITE_ENDPOINT || 'https://app.menghuan.life/v1' }}
           APPWRITE_PROJECT_ID: ${{ vars.APPWRITE_PROJECT_ID || '6b32593800118b039205' }}

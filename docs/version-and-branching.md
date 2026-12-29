@@ -117,7 +117,7 @@
    - Secret `APPWRITE_API_KEY`（**发布到 Appwrite 必需**，用于 CI 上传安装包与更新表）
    - Variable `APPWRITE_ENDPOINT`（默认 `https://app.menghuan.life/v1`）、`APPWRITE_PROJECT_ID`（默认 `6b32593800118b039205`）
    - 真实 API Key 只放 `.env.local`（已 gitignore）或 GitHub Secrets，**严禁写入仓库文件**。
-2. **pnpm 版本一致性**：所有 GitHub Actions workflow 统一安装 **pnpm 10**，并在 `package.json` 声明 `"packageManager": "pnpm@10.22.0"`，杜绝 pnpm 9 读 pnpm 10 `pnpm-workspace.yaml` 导致 `ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`。
+2. **pnpm 版本一致性**：`package.json` 中声明唯一的 `"packageManager": "pnpm@10.22.0"` 作为真源；所有 GitHub Actions workflow 使用 `pnpm/action-setup@v4` **不带 `version` 输入**（否则 action 会报 `Multiple versions of pnpm specified`），统一安装 `packageManager` 指定的 pnpm 10，杜绝 pnpm 9 读 pnpm 10 `pnpm-workspace.yaml` 导致 `ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`。
 3. **依赖升级规则**：
    - 不在版本封版重构分支上混入无关大版本依赖升级。
    - Dependabot 升级若涉及 `overrides` 包（如 `nanoid`），必须同步更新 `pnpm-workspace.yaml` 并本地执行 `pnpm install --lockfile-only` 刷新 lockfile 后再提 PR；非 overrides 的普通升级若因 CI pnpm 版本报错，应先修 CI pnpm 版本再让机器人 `@dependabot rebase`。
