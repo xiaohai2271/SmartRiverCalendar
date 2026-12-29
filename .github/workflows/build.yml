@@ -13,14 +13,52 @@ on:
           - windows
           - linux
           - macos
+      version:
+        description: 'Release version (must match package.json, e.g. 0.3.0; required for manual release)'
+        required: false
+        type: string
+      publish_appwrite:
+        description: 'Publish artifacts to Appwrite updater (manual dispatch only)'
+        required: false
+        default: false
+        type: boolean
   push:
-    branches: [main, master]
+    branches: [main]
   release:
     types: [published]
 
 jobs:
+  verify-release:
+    name: 版本与发布来源校验
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 校验版本一致性与 tag 来源
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            node scripts/verify-release.mjs --tag "${{ github.event.release.tag_name }}"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.version }}" ]; then
+            if [ "${{ github.ref_name }}" != "main" ]; then
+              echo "::error::手动发布只能从 main 分支触发（当前: ${{ github.ref_name }}）"
+              exit 1
+            fi
+            node scripts/verify-release.mjs --expect-version "${{ inputs.version }}"
+          else
+            node scripts/verify-release.mjs
+          fi
+
   build-windows:
-    if: (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'windows')) || github.event_name == 'release'
+    needs: [verify-release]
+    if: (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'windows')) || (github.event_name == 'release' && github.event.release.prerelease == false)
     permissions:
       contents: write
     runs-on: windows-latest
@@ -36,7 +74,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'pnpm'
 
       - name: Install Rust
@@ -74,7 +112,8 @@ jobs:
             src-tauri/target/release/bundle/msi/${{ steps.finder.outputs.msiSig }}
 
   build-linux:
-    if: (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'linux')) || github.event_name == 'release'
+    needs: [verify-release]
+    if: (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'linux')) || (github.event_name == 'release' && github.event.release.prerelease == false)
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -90,7 +129,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'pnpm'
 
       - name: Install Rust
@@ -127,7 +166,8 @@ jobs:
             src-tauri/target/release/bundle/appimage/${{ steps.finder.outputs.sig }}
 
   build-macos:
-    if: (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'macos')) || github.event_name == 'release'
+    needs: [verify-release]
+    if: (github.event_name == 'workflow_dispatch' && (inputs.platform == 'all' || inputs.platform == 'macos')) || (github.event_name == 'release' && github.event.release.prerelease == false)
     permissions:
       contents: write
     runs-on: macos-latest
@@ -143,7 +183,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'pnpm'
 
       - name: Install Rust
@@ -176,21 +216,97 @@ jobs:
 
   release:
     needs: [build-windows, build-linux, build-macos]
-    # 至少一个平台成功即可挂载产物，避免单平台失败阻塞整次发版
-    if: always() && github.event_name == 'release' && !cancelled() && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success' || needs.build-macos.result == 'success')
+    # 正式 release 事件或手动发布（Windows 成功）时挂载产物到 GitHub Release
+    if: always() && !cancelled() && (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.version != '')) && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success' || needs.build-macos.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag }}
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
 
+      - name: 计算 Release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            TAG="${{ github.event.release.tag_name }}"
+          else
+            TAG="v${{ inputs.version }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: 确认 GitHub Release 存在（不存在则从 main 创建）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          NOTES: ${{ github.event.release.body || '小河日历版本发布' }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --target main --title "$RELEASE_TAG" --notes "$NOTES"
+          fi
+
       - name: Create Release
         uses: softprops/action-gh-release@v1
         with:
+          tag_name: ${{ steps.meta.outputs.tag }}
           files: artifacts/**/*
           draft: false
+          fail_on_unmatched_files: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-appwrite:
+    needs: [release, build-windows]
+    # 正式 release 自动发布；手动触发需显式传入 version 且勾选 publish_appwrite，防止误覆盖线上更新源
+    if: always() && !cancelled() && (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish_appwrite == true && inputs.version != '')) && needs.build-windows.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 校验发布版本号（禁止用分支名当版本号）
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            VERSION="${{ github.event.release.tag_name }}"
+          else
+            VERSION="${{ inputs.version }}"
+          fi
+          VERSION="${VERSION#v}"
+          echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
+          node scripts/verify-release.mjs --tag "v$VERSION"
+
+      - name: 检查 APPWRITE_API_KEY 已配置
+        env:
+          APPWRITE_API_KEY: ${{ secrets.APPWRITE_API_KEY }}
+        run: |
+          if [ -z "$APPWRITE_API_KEY" ]; then
+            echo "::error::缺少 GitHub Secret APPWRITE_API_KEY，无法发布到 Appwrite 更新源"
+            exit 1
+          fi
+
+      - name: Install node-appwrite for publish script
+        run: npm install node-appwrite@^33.1.0 --prefix apps/server --no-save --no-package-lock
+
+      - name: Publish release to Appwrite
+        run: node apps/server/scripts/publish-release.mjs --dir artifacts --version "$RELEASE_VERSION" --notes "小河日历 v$RELEASE_VERSION 正式版"
+        env:
+          APPWRITE_ENDPOINT: ${{ vars.APPWRITE_ENDPOINT || 'https://app.menghuan.life/v1' }}
+          APPWRITE_PROJECT_ID: ${{ vars.APPWRITE_PROJECT_ID || '6b32593800118b039205' }}
+          APPWRITE_API_KEY: ${{ secrets.APPWRITE_API_KEY }}

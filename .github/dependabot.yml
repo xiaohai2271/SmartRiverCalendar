@@ -1,0 +1,38 @@
+# 依赖升级机器人配置
+# 规则见 docs/version-and-branching.md 第六节：限制并发 PR 数，避免大量过期/冲突分支堆积
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: "monthly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    target-branch: "main"
+    commit-message:
+      prefix: "chore(deps)"
+      include: "scope"
+    labels:
+      - "dependencies"
+    # 大版本升级需人工评估，不自动批量开 PR
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # pnpm-workspace.yaml overrides 锁定的包由人工统一升级并刷新 lockfile
+      - dependency-name: "nanoid"
+
+  - package-ecosystem: cargo
+    directory: "/src-tauri"
+    schedule:
+      interval: "monthly"
+      day: "monday"
+    open-pull-requests-limit: 2
+    target-branch: "main"
+    commit-message:
+      prefix: "chore(deps)"
+      include: "scope"
+    labels:
+      - "dependencies"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

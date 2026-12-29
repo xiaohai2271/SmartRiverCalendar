@@ -10,6 +10,19 @@
 
 一款基于 Tauri 2.x + Vue 3 + TypeScript 构建的跨平台桌面日历应用，支持多日历管理、多种视图模式、农历/节假日显示。
 
+## 仓库组成与线上站点
+
+本仓库采用 **pnpm monorepo**，包含桌面应用、静态官网、用户控制台与 Appwrite 后端：
+
+| 目录 / 工程 | 说明 | 当前线上地址 |
+|-------------|------|--------------|
+| 根目录 `src/` + `src-tauri/` | Tauri 桌面应用 + Web 在线版 | Web API 直连 `https://calendar-api.functions.app.menghuan.life/v1` |
+| `apps/web` | 纯静态官网（App 展示、截图、下载，无登录态） | <https://calendar-web.sites.app.menghuan.life> |
+| `apps/console` | 独立用户控制台（登录/注册/OAuth/资料/安全/第三方日历/回收站） | <https://calendar-console.sites.app.menghuan.life> |
+| `apps/server` | Appwrite 后端（TablesDB schema、API Function、软件更新、部署脚本） | <https://calendar-api.functions.app.menghuan.life/v1> |
+
+详细部署与运维手册见 [apps/server/README.md](./apps/server/README.md)。
+
 > 本项目全程采用 AI 辅助开发流程交付（MCP 工具 + Skills + 多 Agent 协作规范），从需求 SPEC、编码、测试到 CHANGELOG 均在结构化 AI 协作流中完成。
 
 </div>
@@ -34,10 +47,12 @@
   - 统一全天/普通事件样式
   - 日期格和事件块右键菜单快捷操作
 - **精简面板**:
-  - 紧凑/默认/宽松三种尺寸
-  - 实时时钟、农历月份显示
-  - 快速查看日期和日程
-  - 与主窗口联动
+  - 紧凑/默认/宽松三种窗口尺寸，修改后实时生效
+  - 实时时钟、农历月份/日期、节气、节假日与调休徽标展示
+  - 月历网格展示农历副行、「休/补」角标与日程事件圆点（支持上/下月切换与年月快速选择）
+  - 交互快捷：双击日期或按 Enter 预填日期新建日程，单击事件圆点打开主窗口事件详情，右键菜单支持创建/查看日程、创建/按截止日期筛选待办及在主界面打开
+  - 失焦自动隐藏（带短暂焦点弹跳保护）、Esc 关闭，与系统托盘「日历面板」勾选状态及提醒窗口位置实时联动
+  - 详细使用说明见 [精简日历面板使用指南](docs/user-guides/calendar-popup-guide.md)
 - **时钟点击唤醒**: Windows 系统时钟点击检测，可唤醒已隐藏的应用窗口
 - **系统托盘集成**: 最小化到系统托盘运行，支持托盘图标、右键菜单、快速操作
 
@@ -146,8 +161,14 @@ pnpm tauri:build
   - 一周起始日: 设置周一或周日为一周起始
   - 显示选项: 农历、节假日、节气等显示控制
 - **精简面板设置**:
-  - 窗口大小: 紧凑/默认/宽松
-  - 显示选项: 今日信息、徽标样式
+  - 窗口尺寸: 紧凑模式 (small) / 默认大小 (medium) / 宽松视口 (large)，保存后跨窗口广播实时生效
+  - 日期详情显示农历 (`popupShowLunar`): 控制顶部公历/农历/星期信息栏
+  - 显示农历节日 (`popupShowLunarFestival`): 控制顶部与格子内的农历节日文字
+  - 显示节气 (`popupShowSolarTerm`): 控制节气标签与格子内节气文字显示
+  - 显示法定节假日/调休 (`popupShowHoliday`): 控制节假日名称、放假「休」与调休「补」角标
+  - 显示日程事件 (`popupShowEvents`): 控制日历网格中每日日程圆点标记
+  - 小月历格子显示农历 (`popupCalendarShowLunar`): 控制日历格内公历数字下方的农历副行
+  - 恢复默认设置: 一键重置全部精简面板开关与尺寸并同步到打开的弹窗
 - **系统集成**:
   - 开机自启
   - 启动时最小化
